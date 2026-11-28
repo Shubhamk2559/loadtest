@@ -1,0 +1,9 @@
+# NEVER commit these - they give full access to your Telegram account
+data/
+*.session
+*.session-journal
+config.json
+state.json
+.env
+venv/
+__pycache__/

@@ -1,0 +1,9 @@
+services:
+  bot:
+    build: .
+    container_name: link-backup-bot
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./data:/data
