@@ -41,7 +41,14 @@ pip install -r requirements.txt
 python bot.py
 ```
 
+## Kaise kaam karta hai (har link ke liye, ek-ek karke)
+1. File bot me link open -> saari files collect (bot ke bheje sequence me)
+2. Promo files skip (Promo skip menu me image + caption save karo)
+3. Destination me pehle source ki **original post forward** (caption ke saath), uske niche files usi sequence me
+4. File bot ki chat se saare messages delete
+
 ## Bot me
+- Promo skip: promo message (image + caption) forward karo, ya 'Skip last file' ON karo
 - Source / Destination channel chuno
 - Range: Set FROM post / Set TO post (forward, link ya message ID)
 - Scan & Start -> Status (live), Pause, Resume, Stop

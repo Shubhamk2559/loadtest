@@ -1,3 +1,4 @@
 telethon>=1.40
 cryptg
 qrcode
+Pillow

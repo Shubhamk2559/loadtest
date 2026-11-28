@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """
-Channel Backup Bot v2  (button UI)
+Channel Backup Bot v3  (button UI)
 
 Two Telethon clients in one process:
-  * USER account (QR login)  -> opens file-store-bot links, downloads, uploads (no compression)
+  * USER account (QR login)    -> opens file-store-bot links, downloads, uploads (no compression)
   * Your BOT (from @BotFather) -> the button menu you use to control everything
 
-Install:  pip install telethon cryptg qrcode
-Run:      python link_backup_bot_v2.py
-Then open your bot in Telegram and press /start.
-(Reuses backup_session + config.json from v1 if they are in the same folder.)
+Per link (strictly ONE link at a time):
+  1. open link in the file bot, collect all files (sorted in the order the bot sent them)
+  2. drop promo files (image+caption you saved in "Promo skip")
+  3. destination: forward the ORIGINAL source post (with caption) first, then the files in order
+  4. delete everything from the file-bot chat
+
+Install:  pip install -r requirements.txt
+Run:      python bot.py        (then open your bot in Telegram, press /start)
 """
 import asyncio
+import difflib
 import getpass
+import io
 import json
 import logging
 import os
@@ -30,11 +36,13 @@ CONFIG_FILE = "config.json"
 STATE_FILE = "state.json"
 DL_DIR = "/tmp/tgbackup"
 
-TRANSFER_WORKERS = 3
-FIRST_REPLY_TIMEOUT = 60
-IDLE_TIMEOUT = 25
+LOOKAHEAD = 2             # files on disk at once (one uploading + next one downloading)
+FIRST_REPLY_TIMEOUT = 60  # seconds to wait for the file bot's first file
+IDLE_TIMEOUT = 25         # stop collecting after this many idle seconds
 HARD_TIMEOUT = 1800
 DELAY_BETWEEN_LINKS = 3
+PROMO_CAPTION_SIMILARITY = 0.85
+PROMO_HASH_DISTANCE = 10  # of 64 bits
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("backup")
@@ -61,7 +69,7 @@ def save_json(path, data):
 
 CFG = load_json(CONFIG_FILE, {})
 _st = load_json(STATE_FILE, {})
-if isinstance(_st, list):  # v1 format
+if isinstance(_st, list):
     _st = {"done": _st, "failed": []}
 DONE = set(_st.get("done", []))
 FAILED = set(_st.get("failed", []))
@@ -71,13 +79,17 @@ def save_state():
     save_json(STATE_FILE, {"done": sorted(DONE), "failed": sorted(FAILED)})
 
 
+def save_cfg():
+    save_json(CONFIG_FILE, CFG)
+
+
 def ask(key, prompt, cast=str):
     if not CFG.get(key):
         val = os.environ.get(key.upper())  # API_ID / API_HASH / BOT_TOKEN env also works
         if val is None:
             val = input(prompt)
         CFG[key] = cast(val.strip())
-        save_json(CONFIG_FILE, CFG)
+        save_cfg()
 
 
 ask("api_id", "API ID (my.telegram.org): ", int)
@@ -91,16 +103,14 @@ bot = TelegramClient(BOT_SESSION, CFG["api_id"], CFG["api_hash"],
 
 OWNER = {"id": None}
 link_q: asyncio.Queue = asyncio.Queue()
-xfer_q: asyncio.Queue = asyncio.Queue()
 running = asyncio.Event()
-LINK_TASK = None
-XFER_TASKS = []
+WORKER = {"task": None}
 LIVE = {"task": None}
 AWAIT = {"mode": None}
 SCAN = {"posts": []}
 CH_CACHE = []   # [(peer_id, title)]
-INFLIGHT = set()
-CURRENT = {}    # msg.id -> text
+CURRENT = {}    # msg.id -> progress text
+NOW = {"text": ""}
 
 STATS = {"links_total": 0, "links_done": 0, "links_failed": 0, "files_total": 0, "files_done": 0}
 
@@ -179,22 +189,83 @@ def has_file(m):
     return bool(m.document or m.photo or m.video or m.audio or m.voice)
 
 
+def norm(s):
+    return " ".join((s or "").lower().split())
+
+
 async def enqueue_post(post):
     links = pending_links(post)
     if not links:
         return 0
     STATS["links_total"] += len(links)
-    await link_q.put((post.id, links))
+    await link_q.put((post, links))
     return len(links)
 
 
-# ======================= fetch from file bot =======================
+# ======================= promo detection =======================
+def dhash_bytes(data):
+    """64-bit difference hash of an image (None if Pillow is missing / bad image)."""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(data)).convert("L").resize((9, 8), Image.LANCZOS)
+        px = list(im.getdata())
+        bits = 0
+        for r in range(8):
+            for c in range(8):
+                bits = (bits << 1) | (1 if px[r * 9 + c] > px[r * 9 + c + 1] else 0)
+        return bits
+    except Exception:
+        return None
+
+
+async def is_promo(m, promos):
+    cap = norm(m.raw_text)
+    if m.photo:
+        if any(p.get("hash") for p in promos):
+            data = await client.download_media(m, file=bytes)
+            h = dhash_bytes(data) if data else None
+            if h is not None:
+                for p in promos:
+                    if p.get("hash") and bin(h ^ int(p["hash"], 16)).count("1") <= PROMO_HASH_DISTANCE:
+                        return True
+        if cap:
+            for p in promos:
+                if p.get("caption") and difflib.SequenceMatcher(None, cap, p["caption"]).ratio() >= PROMO_CAPTION_SIMILARITY:
+                    return True
+    else:
+        # non-photo files are only skipped by caption-only promos (never by image promos)
+        if cap:
+            for p in promos:
+                if not p.get("hash") and p.get("caption") and \
+                        difflib.SequenceMatcher(None, cap, p["caption"]).ratio() >= PROMO_CAPTION_SIMILARITY:
+                    return True
+    return False
+
+
+async def filter_promo(files):
+    promos = CFG.get("promos") or []
+    kept, found = [], False
+    for m in files:
+        if promos and await is_promo(m, promos):
+            log.info("promo skipped (msg %s)", m.id)
+            found = True
+            continue
+        kept.append(m)
+    if CFG.get("skip_last") and not found and kept:
+        log.info("skip_last: dropping last file")
+        kept = kept[:-1]
+    return kept
+
+
+# ======================= talk to the file bot =======================
 async def fetch_from_bot(bot_name, payload):
-    got = []
+    """Returns (files sorted in bot's order, ids of every message in that chat for later deletion)."""
+    got, junk = [], []
     state = {"last": time.monotonic()}
 
     async def on_reply(ev):
         state["last"] = time.monotonic()
+        junk.append(ev.message.id)
         if has_file(ev.message):
             got.append(ev.message)
 
@@ -202,7 +273,8 @@ async def fetch_from_bot(bot_name, payload):
     client.add_event_handler(on_reply, builder)
     try:
         t0 = state["last"] = time.monotonic()
-        await client.send_message(bot_name, f"/start {payload}")
+        sent = await client.send_message(bot_name, f"/start {payload}")
+        junk.append(sent.id)
         while True:
             await asyncio.sleep(1)
             now = time.monotonic()
@@ -215,62 +287,55 @@ async def fetch_from_bot(bot_name, payload):
                 break
     finally:
         client.remove_event_handler(on_reply, builder)
-    return got
+    got.sort(key=lambda m: m.id)  # same sequence as the bot sent them
+    return got, junk
 
 
-def finish_file(job, ok):
-    job["left"] -= 1
-    if not ok:
-        job["bad"] += 1
-    else:
-        STATS["files_done"] += 1
-    if job["left"] == 0:
-        INFLIGHT.discard(job["key"])
-        if job["bad"] == 0:
-            DONE.add(job["key"])
-            STATS["links_done"] += 1
+# ======================= destination: header + files =======================
+async def album_messages(post):
+    if not post.grouped_id:
+        return [post]
+    ids = list(range(max(1, post.id - 10), post.id + 11))
+    msgs = await client.get_messages(CFG["source"], ids=ids)
+    album = [m for m in msgs if m and m.grouped_id == post.grouped_id]
+    return sorted(album, key=lambda m: m.id) or [post]
+
+
+async def send_header(post):
+    """Forward the original source post (whole album + caption) to destination. Returns dest message ids."""
+    album = await album_messages(post)
+    ids = [m.id for m in album]
+    try:
+        res = await client.forward_messages(CFG["dest"], ids, from_peer=CFG["source"])
+        res = res if isinstance(res, list) else [res]
+        return [m.id for m in res if m]
+    except Exception as e:
+        log.warning("forward failed (%s) -> copying the post instead", e)
+
+    work = os.path.join(DL_DIR, f"hdr_{post.id}")
+    os.makedirs(work, exist_ok=True)
+    try:
+        media = [m for m in album if m.photo or m.document]
+        if media:
+            paths = [await client.download_media(m, file=work + "/") for m in media]
+            caps = [m.text or "" for m in media]
+            if len(paths) == 1:
+                sent = await client.send_file(CFG["dest"], paths[0], caption=caps[0])
+            else:
+                sent = await client.send_file(CFG["dest"], paths, caption=caps)
         else:
-            STATS["links_failed"] += 1
-            FAILED.add(job["post_id"])
-        save_state()
+            sent = await client.send_message(CFG["dest"], post.text or "(post)",
+                                             formatting_entities=post.entities, link_preview=False)
+        sent = sent if isinstance(sent, list) else [sent]
+        return [m.id for m in sent]
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
-async def link_worker():
-    while True:
-        post_id, links = await link_q.get()
-        remaining = len(links)
-        try:
-            await running.wait()
-            for b, p in links:
-                key = f"{b.lower()}:{p}"
-                if key in DONE or key in INFLIGHT:
-                    STATS["links_total"] -= 1
-                    remaining -= 1
-                    continue
-                log.info("opening %s start=%s", b, p)
-                files = await fetch_from_bot(b, p)
-                remaining -= 1
-                if not files:
-                    log.warning("no files for %s", key)
-                    STATS["links_failed"] += 1
-                    FAILED.add(post_id)
-                    save_state()
-                    continue
-                job = {"key": key, "left": len(files), "bad": 0, "post_id": post_id}
-                INFLIGHT.add(key)
-                STATS["files_total"] += len(files)
-                for m in files:
-                    await xfer_q.put((m, job))
-                await asyncio.sleep(DELAY_BETWEEN_LINKS)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("link worker error")
-        finally:
-            STATS["links_total"] -= remaining
+def work_dir(m):
+    return os.path.join(DL_DIR, f"{m.chat_id}_{m.id}")
 
 
-# ======================= download + upload =======================
 def make_progress(msg_id, icon, name):
     t0 = time.monotonic()
     last = {"t": 0}
@@ -285,81 +350,200 @@ def make_progress(msg_id, icon, name):
     return cb
 
 
-async def transfer(msg):
-    dest = CFG.get("dest")
-    if not dest:
-        raise RuntimeError("destination not set")
-    work = os.path.join(DL_DIR, f"{msg.chat_id}_{msg.id}")
+def file_name(m):
+    return m.file.name if m.file and m.file.name else f"file_{m.id}"
+
+
+async def download_one(m):
+    work = work_dir(m)
     os.makedirs(work, exist_ok=True)
-    name = (msg.file.name if msg.file and msg.file.name else f"file_{msg.id}")
+    name = file_name(m)
+    for attempt in range(3):
+        try:
+            path = await client.download_media(m, file=work + "/", progress_callback=make_progress(m.id, "⬇️", name))
+            if path:
+                thumb = None
+                if m.document and m.document.thumbs:
+                    try:
+                        thumb = await client.download_media(m, file=os.path.join(work, "thumb.jpg"), thumb=-1)
+                    except Exception:
+                        thumb = None
+                return {"path": path, "thumb": thumb, "name": name}
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("download failed (attempt %d)", attempt + 1)
+            await asyncio.sleep(5)
+    raise RuntimeError(f"download failed: {name}")
+
+
+async def upload_one(m, info):
+    is_video = bool(m.video)
+    attrs = m.document.attributes if m.document else None
+    for attempt in range(3):
+        try:
+            return await client.send_file(
+                CFG["dest"], info["path"],
+                caption=m.text or "",
+                attributes=attrs,
+                thumb=info["thumb"],
+                force_document=bool(m.document) and not is_video and not m.audio and not m.voice,
+                supports_streaming=is_video,
+                part_size_kb=512,
+                progress_callback=make_progress(m.id, "⬆️", info["name"]),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("upload failed (attempt %d)", attempt + 1)
+            await asyncio.sleep(5)
+    raise RuntimeError(f"upload failed: {info['name']}")
+
+
+def spawn_delete(entity, ids):
+    """Fire-and-forget delete (also used while being cancelled)."""
+    ids = [i for i in ids if i]
+    if not ids:
+        return
+
+    async def _do():
+        try:
+            await client.delete_messages(entity, ids)
+        except Exception:
+            log.exception("delete failed")
+    asyncio.create_task(_do())
+
+
+async def run_link(post, b, p, ctx):
+    """Process ONE link completely. Returns True on success."""
+    key = f"{b.lower()}:{p}"
+    NOW["text"] = f"🔗 {b} (post #{post.id}) - file bot se files le raha hoon"
+    log.info("opening %s start=%s", b, p)
+    files, junk = await fetch_from_bot(b, p)
+    if not files:
+        log.warning("no files for %s", key)
+        spawn_delete(b, junk)
+        return False
+    files = await filter_promo(files)
+    if not files:
+        log.warning("only promo files for %s", key)
+        spawn_delete(b, junk)
+        return False
+
+    STATS["files_total"] += len(files)
+    NOW["text"] = f"🔗 {b} (post #{post.id}) - {len(files)} files"
+    sem = asyncio.Semaphore(LOOKAHEAD)
+    uploaded = []   # destination message ids of this link (files only)
+    new_header = False
+
+    async def dl(m):
+        await sem.acquire()
+        try:
+            return await download_one(m)
+        except BaseException:
+            sem.release()
+            raise
+
+    tasks = [asyncio.create_task(dl(m)) for m in files]
+    ok = False
     try:
-        path = await client.download_media(msg, file=work + "/", progress_callback=make_progress(msg.id, "⬇️", name))
-        if not path:
-            raise RuntimeError("download returned nothing")
-        thumb, attrs = None, None
-        if msg.document:
-            attrs = msg.document.attributes
-            if msg.document.thumbs:
-                try:
-                    thumb = await client.download_media(msg, file=os.path.join(work, "thumb.jpg"), thumb=-1)
-                except Exception:
-                    thumb = None
-        is_video = bool(msg.video)
-        await client.send_file(
-            dest, path,
-            caption=msg.text or "",
-            attributes=attrs,
-            thumb=thumb,
-            force_document=bool(msg.document) and not is_video and not msg.audio and not msg.voice,
-            supports_streaming=is_video,
-            part_size_kb=512,
-            progress_callback=make_progress(msg.id, "⬆️", name),
-        )
-        log.info("uploaded %s", name)
-    finally:
-        CURRENT.pop(msg.id, None)
-        shutil.rmtree(work, ignore_errors=True)
-
-
-async def xfer_worker():
-    while True:
-        msg, job = await xfer_q.get()
-        await running.wait()
-        ok = False
-        for attempt in range(3):
+        if not ctx["header"]:
+            ctx["header"] = await send_header(post)
+            new_header = True
+        for m, t in zip(files, tasks):  # strictly in order
+            info = await t
             try:
-                await transfer(msg)
-                ok = True
-                break
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.exception("transfer failed (attempt %d)", attempt + 1)
-                await asyncio.sleep(5)
-        finish_file(job, ok)
+                sent = await upload_one(m, info)
+                uploaded.append(sent.id)
+                STATS["files_done"] += 1
+            finally:
+                CURRENT.pop(m.id, None)
+                shutil.rmtree(work_dir(m), ignore_errors=True)
+                sem.release()
+        ok = True
+    except asyncio.CancelledError:
+        spawn_delete(CFG["dest"], uploaded + (ctx["header"] if new_header else []))
+        if new_header:
+            ctx["header"] = None
+        raise
+    except Exception:
+        log.exception("link failed: %s", key)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            pass
+        for m in files:
+            CURRENT.pop(m.id, None)
+            shutil.rmtree(work_dir(m), ignore_errors=True)
+
+    if ok:
+        spawn_delete(b, junk)  # clean the file-bot chat
+        return True
+
+    # failed -> keep destination clean (remove partial files, and the header if nothing else uses it)
+    spawn_delete(CFG["dest"], uploaded + (ctx["header"] if new_header else []))
+    if new_header:
+        ctx["header"] = None
+    return False
 
 
-def start_workers():
-    global LINK_TASK, XFER_TASKS
-    LINK_TASK = asyncio.create_task(link_worker())
-    XFER_TASKS = [asyncio.create_task(xfer_worker()) for _ in range(TRANSFER_WORKERS)]
+async def post_worker():
+    while True:
+        post, links = await link_q.get()
+        remaining = len(links)
+        ctx = {"header": None}
+        try:
+            for b, p in links:
+                await running.wait()
+                key = f"{b.lower()}:{p}"
+                if key in DONE:
+                    STATS["links_total"] -= 1
+                    remaining -= 1
+                    continue
+                ok = False
+                try:
+                    ok = await run_link(post, b, p, ctx)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("run_link error")
+                remaining -= 1
+                if ok:
+                    DONE.add(key)
+                    FAILED.discard(post.id)
+                    STATS["links_done"] += 1
+                else:
+                    FAILED.add(post.id)
+                    STATS["links_failed"] += 1
+                save_state()
+                NOW["text"] = ""
+                await asyncio.sleep(DELAY_BETWEEN_LINKS)
+        finally:
+            STATS["links_total"] -= remaining
+
+
+def start_worker():
+    WORKER["task"] = asyncio.create_task(post_worker())
 
 
 async def hard_stop():
-    global link_q, xfer_q
-    tasks = [LINK_TASK] + XFER_TASKS
-    for t in tasks:
+    global link_q
+    t = WORKER["task"]
+    if t:
         t.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(t, return_exceptions=True)
     link_q = asyncio.Queue()
-    xfer_q = asyncio.Queue()
     reset_stats()
-    INFLIGHT.clear()
     CURRENT.clear()
+    NOW["text"] = ""
     running.set()
     CFG["paused"] = False
-    save_json(CONFIG_FILE, CFG)
-    start_workers()
+    save_cfg()
+    start_worker()
 
 
 # ======================= live auto mode =======================
@@ -385,6 +569,7 @@ def menu_text():
         f"📥 Source: {CFG.get('source_name', '❌ not set')}\n"
         f"📤 Destination: {CFG.get('dest_name', '❌ not set')}\n"
         f"🎯 Range: {rng}\n"
+        f"🚫 Promo skip: {len(CFG.get('promos') or [])} saved\n"
         f"🔴 Auto new posts: {'ON' if CFG.get('auto') else 'OFF'}"
     )
 
@@ -392,7 +577,7 @@ def menu_text():
 def menu_buttons():
     return [
         [B("📥 Source channel", "ch:src:0"), B("📤 Destination", "ch:dst:0")],
-        [B("🎯 Select range", "rg:menu")],
+        [B("🎯 Select range", "rg:menu"), B("🚫 Promo skip", "pr:menu")],
         [B("🔍 Scan & Start", "go:scan")],
         [B("📊 Status", "q:status"), B("🔁 Retry failed", "q:retry")],
         [B(f"🔴 Auto new posts: {'ON' if CFG.get('auto') else 'OFF'}", "q:auto")],
@@ -427,6 +612,24 @@ def channel_view(kind, page):
     title = "📥 Source channel chuno (jisme link wali posts hain)" if kind == "src" \
         else "📤 Destination channel chuno (private backup channel)"
     return title, rows
+
+
+def promo_view():
+    n = len(CFG.get("promos") or [])
+    text = (
+        "🚫 **Promo skip**\n\n"
+        f"Saved promos: {n}\n\n"
+        "➕ Add dabake promo message (image + caption) bhejo ya file bot se forward karo. "
+        "Aise files har link me skip hongi.\n\n"
+        "⏭ 'Skip last file' ON ho to har link ki aakhri file skip hogi "
+        "(sirf tab jab koi saved promo match na ho)."
+    )
+    rows = [
+        [B("➕ Add promo", "pr:add"), B("🗑 Clear all", "pr:clear")],
+        [B(f"⏭ Skip last file: {'ON' if CFG.get('skip_last') else 'OFF'}", "pr:last")],
+        [B("🏠 Menu", "m:main")],
+    ]
+    return text, rows
 
 
 async def describe_post(pid):
@@ -467,10 +670,12 @@ def status_view():
         f"State: {state}",
         f"Links: {s['links_done']}/{s['links_total']}  (failed: {s['links_failed']})",
         f"Files uploaded: {s['files_done']}/{s['files_total']}",
-        f"Queue: {link_q.qsize()} links, {xfer_q.qsize()} files",
+        f"Queue: {link_q.qsize()} posts",
     ]
+    if NOW["text"]:
+        lines.append("\n" + NOW["text"])
     if CURRENT:
-        lines.append("\nAbhi chal raha:")
+        lines.append("")
         lines += list(CURRENT.values())[:6]
     rows = [
         [B("⏸ Pause" if running.is_set() else "▶️ Resume", "q:pause" if running.is_set() else "q:resume"),
@@ -533,7 +738,7 @@ async def on_callback(ev):
         await ev.answer("Private bot", alert=True)
         return
     d = ev.data.decode()
-    AWAIT["mode"] = None if not d.startswith("rg:") or d in ("rg:menu",) else AWAIT["mode"]
+    AWAIT["mode"] = None
 
     try:
         if d == "noop":
@@ -560,12 +765,39 @@ async def on_callback(ev):
                 CFG["from"] = CFG["to"] = None
             CFG[key] = pid
             CFG[key + "_name"] = name
-            save_json(CONFIG_FILE, CFG)
+            save_cfg()
             warn = ""
             if CFG.get("source") and CFG.get("source") == CFG.get("dest"):
                 warn = "\n\n⚠️ Source aur destination same hain! Alag channel rakho."
             await safe_edit(ev, menu_text() + warn, menu_buttons())
 
+        # ---------- promo ----------
+        elif d == "pr:menu":
+            text, rows = promo_view()
+            await safe_edit(ev, text, rows)
+
+        elif d == "pr:add":
+            AWAIT["mode"] = "promo"
+            await safe_edit(
+                ev,
+                "🚫 Promo wala message (image + caption) yahan bhejo.\n\n"
+                "Sabse aasan: file bot me jo promo aata hai use seedha is bot ko **forward** karo.",
+                [[B("❌ Cancel", "pr:menu")]],
+            )
+
+        elif d == "pr:clear":
+            CFG["promos"] = []
+            save_cfg()
+            text, rows = promo_view()
+            await safe_edit(ev, text, rows)
+
+        elif d == "pr:last":
+            CFG["skip_last"] = not CFG.get("skip_last")
+            save_cfg()
+            text, rows = promo_view()
+            await safe_edit(ev, text, rows)
+
+        # ---------- range ----------
         elif d == "rg:menu":
             if not CFG.get("source"):
                 await ev.answer("Pehle source channel chuno", alert=True)
@@ -588,10 +820,11 @@ async def on_callback(ev):
                 CFG["from"] = None
             if d in ("rg:last", "rg:clear"):
                 CFG["to"] = None
-            save_json(CONFIG_FILE, CFG)
+            save_cfg()
             text, rows = await range_view()
             await safe_edit(ev, text, rows)
 
+        # ---------- scan / start ----------
         elif d == "go:scan":
             if not CFG.get("source") or not CFG.get("dest"):
                 await ev.answer("Pehle source aur destination set karo", alert=True)
@@ -613,7 +846,8 @@ async def on_callback(ev):
                 f"Posts with links: {len(posts)}\n"
                 f"Links: {total}  (already done: {total - todo}, to download: {todo})\n\n"
                 f"First: {await describe_post(posts[0].id)}\n"
-                f"Last: {await describe_post(posts[-1].id)}"
+                f"Last: {await describe_post(posts[-1].id)}\n\n"
+                "Order: purani post se nayi post ki taraf, ek-ek link."
             )
             await safe_edit(ev, text, [[B("✅ Start", "go:start")],
                                        [B("🎯 Range badlo", "rg:menu"), B("❌ Cancel", "m:main")]])
@@ -630,7 +864,7 @@ async def on_callback(ev):
             SCAN["posts"] = []
             running.set()
             CFG["paused"] = False
-            save_json(CONFIG_FILE, CFG)
+            save_cfg()
             text, rows = status_view()
             await safe_edit(ev, text, rows)
             attach_live(ev.chat_id, ev.message_id)
@@ -643,14 +877,14 @@ async def on_callback(ev):
         elif d == "q:pause":
             running.clear()
             CFG["paused"] = True
-            save_json(CONFIG_FILE, CFG)
+            save_cfg()
             text, rows = status_view()
-            await safe_edit(ev, text + "\n\n(chal rahi files poori hongi, naya kaam ruka rahega)", rows)
+            await safe_edit(ev, text + "\n\n(chal raha link poora hoga, uske baad ruk jayega)", rows)
 
         elif d == "q:resume":
             running.set()
             CFG["paused"] = False
-            save_json(CONFIG_FILE, CFG)
+            save_cfg()
             text, rows = status_view()
             await safe_edit(ev, text, rows)
             attach_live(ev.chat_id, ev.message_id)
@@ -658,8 +892,8 @@ async def on_callback(ev):
         elif d == "q:stop":
             await safe_edit(ev, "⏹ Rok raha hoon...")
             await hard_stop()
-            await safe_edit(ev, "⏹ Stopped. Queue clear ho gayi, chal rahi files cancel ho gayi.\n\n" + menu_text(),
-                            menu_buttons())
+            await safe_edit(ev, "⏹ Stopped. Chalta hua link cancel hua (adhura upload destination se hata diya), "
+                                "queue clear.\n\n" + menu_text(), menu_buttons())
 
         elif d == "q:retry":
             if not FAILED or not CFG.get("source"):
@@ -680,7 +914,7 @@ async def on_callback(ev):
 
         elif d == "q:auto":
             CFG["auto"] = not CFG.get("auto")
-            save_json(CONFIG_FILE, CFG)
+            save_cfg()
             await safe_edit(ev, menu_text(), menu_buttons())
 
         elif d == "q:reset":
@@ -699,7 +933,7 @@ async def on_callback(ev):
 
 
 async def parse_post_ref(m):
-    """Return message id from a forwarded channel post, a t.me link, or a plain number."""
+    """Message id from a forwarded channel post, a t.me link, or a plain number."""
     fwd = m.fwd_from
     if fwd and getattr(fwd, "channel_post", None):
         if fwd.from_id and utils.get_peer_id(fwd.from_id) != CFG.get("source"):
@@ -721,8 +955,30 @@ async def on_text(ev):
     if not owner_only(ev):
         await ev.respond("🔒 Ye private bot hai.")
         return
-    if AWAIT["mode"]:
-        mode = AWAIT["mode"]
+
+    mode = AWAIT["mode"]
+
+    if mode == "promo":
+        cap = norm(ev.raw_text)
+        h = None
+        if ev.photo:
+            data = await bot.download_media(ev.message, file=bytes)
+            h = dhash_bytes(data) if data else None
+        if h is None and len(cap) < 10:
+            await ev.respond("❌ Image (ya kam se kam 10 akshar ka caption) wala message bhejo.",
+                             buttons=[[B("Cancel", "pr:menu")]])
+            return
+        promos = CFG.get("promos") or []
+        promos.append({"hash": f"{h:016x}" if h is not None else None, "caption": cap})
+        CFG["promos"] = promos[-20:]
+        save_cfg()
+        AWAIT["mode"] = None
+        kind = "image + caption" if h is not None and cap else ("image" if h is not None else "caption")
+        text, rows = promo_view()
+        await ev.respond(f"✅ Promo save hua ({kind}).\n\n" + text, buttons=rows)
+        return
+
+    if mode in ("from", "to"):
         pid, err = await parse_post_ref(ev.message)
         if err:
             await ev.respond("❌ " + err, buttons=[[B("Cancel", "rg:menu")]])
@@ -731,11 +987,12 @@ async def on_text(ev):
         f, t = CFG.get("from"), CFG.get("to")
         if f and t and f > t:
             CFG["from"], CFG["to"] = t, f
-        save_json(CONFIG_FILE, CFG)
+        save_cfg()
         AWAIT["mode"] = None
         text, rows = await range_view()
         await ev.respond(text, buttons=rows)
         return
+
     await ev.respond(menu_text(), buttons=menu_buttons())
 
 
@@ -753,7 +1010,7 @@ async def main():
 
     if not CFG.get("paused"):
         running.set()
-    start_workers()
+    start_worker()
 
     log.info("READY -> open @%s in Telegram and press /start", bme.username)
     await asyncio.gather(client.run_until_disconnected(), bot.run_until_disconnected())
