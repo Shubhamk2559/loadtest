@@ -42,9 +42,9 @@ python bot.py
 ```
 
 ## Kaise kaam karta hai (har link ke liye, ek-ek karke)
-1. File bot me link open -> saari files collect (bot ke bheje sequence me)
+1. File bot me link open -> files aate hi parallel download + upload (sequence zaroori nahi, bina compression)
 2. Promo files skip (Promo skip menu me image + caption save karo)
-3. Destination me pehle source ki **original post forward** (caption ke saath), uske niche files usi sequence me
+3. Destination me pehle source ki **original post forward** (caption ke saath), uske niche files (bina caption)
 4. File bot ki chat se saare messages delete
 
 ## Bot me
@@ -52,4 +52,5 @@ python bot.py
 - Source / Destination channel chuno
 - Range: Set FROM post / Set TO post (forward, link ya message ID)
 - Scan & Start -> Status (live), Pause, Resume, Stop
-- Retry failed, Auto new posts ON/OFF, Reset done list
+- Retry failed, Auto new posts ON/OFF
+- Parallel files (speed), Reset downloaded (current range ya sab)
