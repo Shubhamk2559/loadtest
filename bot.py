@@ -33,6 +33,7 @@ from telethon import Button, TelegramClient, events, utils
 from telethon.errors import MessageNotModifiedError, PasswordHashInvalidError, SessionPasswordNeededError
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import ForwardMessagesRequest
+from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.types import InputMessagesFilterDocument, UpdateNewChannelMessage, UpdateNewMessage
 
 DATA_DIR = os.environ.get("DATA_DIR", ".")   # config / state / session files live here
@@ -328,6 +329,10 @@ async def on_logged_in():
         OWNER["id"] = me.id
     LOGIN["ok"] = True
     log.info("user logged in as %s", me.first_name)
+    try:
+        await client(GetStateRequest())  # start receiving updates (needed after QR login)
+    except Exception:
+        log.exception("get_state failed")
     await client.get_dialogs(limit=500)
     if not CFG.get("paused"):
         running.set()
@@ -1325,7 +1330,9 @@ async def main():
         log.info("READY -> open @%s in Telegram and press /start", bme.username)
     else:
         log.info("LOGIN PENDING -> open @%s in Telegram and press /start (QR wahin aayega)", bme.username)
-    await asyncio.gather(client.run_until_disconnected(), bot.run_until_disconnected())
+    # NOTE: client.run_until_disconnected() crashes (AuthKeyUnregistered) while not logged in,
+    # so only the bot keeps the process alive; the user client keeps running in its own tasks.
+    await bot.run_until_disconnected()
 
 
 if __name__ == "__main__":
