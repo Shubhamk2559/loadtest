@@ -1,37 +1,48 @@
 #!/usr/bin/env python3
 """
-Channel Backup Bot v3  (button UI)
+Channel Backup Bot v4  (button UI, Koyeb ready)
 
 Two Telethon clients in one process:
-  * USER account (QR login)    -> opens file-store-bot links, downloads, uploads (no compression)
+  * USER account (QR login INSIDE Telegram, the QR is sent by your bot) -> opens file-store-bot links
   * Your BOT (from @BotFather) -> the button menu you use to control everything
 
 Per link (strictly ONE link at a time):
-  1. open link in the file bot; files stream in and are downloaded+uploaded in parallel (order not kept)
-  2. drop promo files (image+caption you saved in "Promo skip")
-  3. destination: forward the ORIGINAL source post (with caption) first, then the files (no caption)
+  1. open link in the file bot
+  2. the FIRST file the file bot sends (promo) is skipped - never downloaded
+  3. destination: forward the ORIGINAL source post (with caption) first,
+     then every other file/photo/video is FORWARDED from the file bot (no download/upload).
+     If forwarding is blocked (protected content) it falls back to download + upload.
   4. delete everything from the file-bot chat
 
-Install:  pip install -r requirements.txt
-Run:      python bot.py        (then open your bot in Telegram, press /start)
+Env vars (Koyeb): API_ID, API_HASH, BOT_TOKEN, OWNER_ID (your numeric Telegram id),
+                  SESSION_STRING (optional, printed by the bot after the first QR login)
 """
 import asyncio
 import difflib
-import getpass
 import io
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import sys
 import time
 
 from telethon import Button, TelegramClient, events, utils
-from telethon.errors import MessageNotModifiedError, SessionPasswordNeededError
+from telethon.errors import MessageNotModifiedError, PasswordHashInvalidError, SessionPasswordNeededError
+from telethon.sessions import StringSession
+from telethon.tl.functions.messages import ForwardMessagesRequest
+from telethon.tl.types import InputMessagesFilterDocument, UpdateNewChannelMessage, UpdateNewMessage
 
-SESSION = "backup_session"
+DATA_DIR = os.environ.get("DATA_DIR", ".")   # config / state / session files live here
+os.makedirs(DATA_DIR, exist_ok=True)
+os.chdir(DATA_DIR)
+
 BOT_SESSION = "bot_session"
+SESSION_FILE = "session.txt"          # user-account session string (written after QR login)
+BACKUP_NAME = "backup_state.json"     # auto backup of config+state in Saved Messages
+SECRET_KEYS = {"api_id", "api_hash", "bot_token"}
 CONFIG_FILE = "config.json"
 STATE_FILE = "state.json"
 DL_DIR = "/tmp/tgbackup"
@@ -67,6 +78,7 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+BACKUP = {"dirty": False}
 CFG = load_json(CONFIG_FILE, {})
 _st = load_json(STATE_FILE, {})
 if isinstance(_st, list):
@@ -77,16 +89,20 @@ FAILED = set(_st.get("failed", []))
 
 def save_state():
     save_json(STATE_FILE, {"done": sorted(DONE), "failed": sorted(FAILED)})
+    BACKUP["dirty"] = True
 
 
 def save_cfg():
     save_json(CONFIG_FILE, CFG)
+    BACKUP["dirty"] = True
 
 
 def ask(key, prompt, cast=str):
     if not CFG.get(key):
         val = os.environ.get(key.upper())  # API_ID / API_HASH / BOT_TOKEN env also works
         if val is None:
+            if not sys.stdin.isatty():
+                raise SystemExit(f"Missing {key.upper()} -> Koyeb me Environment variable set karo")
             val = input(prompt)
         CFG[key] = cast(val.strip())
         save_cfg()
@@ -96,7 +112,18 @@ ask("api_id", "API ID (my.telegram.org): ", int)
 ask("api_hash", "API HASH: ")
 ask("bot_token", "Bot token (from @BotFather): ")
 
-client = TelegramClient(SESSION, CFG["api_id"], CFG["api_hash"],
+def _session_string():
+    s = os.environ.get("SESSION_STRING", "").strip()
+    if s:
+        return s
+    try:
+        with open(SESSION_FILE) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+client = TelegramClient(StringSession(_session_string()), CFG["api_id"], CFG["api_hash"],
                         flood_sleep_threshold=3600, connection_retries=-1, retry_delay=2)
 bot = TelegramClient(BOT_SESSION, CFG["api_id"], CFG["api_hash"],
                      flood_sleep_threshold=3600, connection_retries=-1, retry_delay=2)
@@ -125,40 +152,209 @@ def is_idle():
     return STATS["links_done"] + STATS["links_failed"] >= STATS["links_total"] and not CURRENT
 
 
-# ======================= QR login (user account) =======================
-def show_qr(url):
-    os.system("clear")
-    print("Telegram > Settings > Devices > Link Desktop Device -> scan this QR (refreshes automatically)\n")
-    try:
-        import qrcode
-        q = qrcode.QRCode(border=1)
-        q.add_data(url)
-        q.make()
-        q.print_ascii(invert=True)
-    except ImportError:
-        print("pip install qrcode  -- link for now:\n", url)
+# ======================= QR login (inside Telegram, sent by the control bot) =======================
+LOGIN = {"ok": False, "task": None, "twofa": None}
+
+QR_CAPTION = (
+    "📲 **Telegram login (QR)**\n\n"
+    "Kisi doosre device se scan karo:\n"
+    "Telegram → Settings → Devices → Link Desktop Device\n\n"
+    "QR har ~30 sec me apne aap badlega."
+)
 
 
-async def login():
-    await client.connect()
-    if await client.is_user_authorized():
-        return
-    if "--code" in sys.argv:
-        await client.start()
-        return
+def qr_png(url):
+    import qrcode
+    img = qrcode.make(url)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    buf.seek(0)
+    buf.name = "qr.png"
+    return buf
+
+
+async def ask_2fa(chat_id):
+    await bot.send_message(chat_id, "🔐 Is account par 2-step verification hai.\n"
+                                    "Password yahan bhejo (bhejte hi message delete ho jayega).")
     while True:
-        qr = await client.qr_login()
-        show_qr(qr.url)
+        LOGIN["twofa"] = asyncio.get_running_loop().create_future()
+        AWAIT["mode"] = "2fa"
+        pw = await LOGIN["twofa"]
         try:
-            await qr.wait(timeout=25)
-            break
-        except asyncio.TimeoutError:
-            continue
-        except SessionPasswordNeededError:
-            pw = await asyncio.to_thread(getpass.getpass, "2-step verification password: ")
             await client.sign_in(password=pw)
             break
-    os.system("clear")
+        except PasswordHashInvalidError:
+            await bot.send_message(chat_id, "❌ Password galat hai, dobara bhejo.")
+    LOGIN["twofa"] = None
+    AWAIT["mode"] = None
+
+
+async def qr_login_flow(chat_id):
+    msg = None
+    try:
+        while True:
+            qr = await client.qr_login()
+            try:
+                if msg is None:
+                    msg = await bot.send_file(chat_id, qr_png(qr.url), caption=QR_CAPTION)
+                else:
+                    msg = await bot.edit_message(chat_id, msg, QR_CAPTION, file=qr_png(qr.url))
+            except Exception:
+                log.exception("QR send/edit failed -> resending")
+                if msg is not None:
+                    try:
+                        await bot.delete_messages(chat_id, msg)
+                    except Exception:
+                        pass
+                msg = await bot.send_file(chat_id, qr_png(qr.url), caption=QR_CAPTION)
+            try:
+                await qr.wait(timeout=25)
+                break
+            except asyncio.TimeoutError:
+                continue
+            except SessionPasswordNeededError:
+                await ask_2fa(chat_id)
+                break
+        if msg is not None:
+            try:
+                await bot.delete_messages(chat_id, msg)
+            except Exception:
+                pass
+        await finish_login(chat_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.exception("QR login failed")
+        try:
+            await bot.send_message(chat_id, f"❌ Login fail hua: {e}\n\n/start dabake dobara try karo.")
+        except Exception:
+            pass
+
+
+async def finish_login(chat_id):
+    sess = client.session.save()
+    with open(SESSION_FILE, "w") as f:
+        f.write(sess)
+    me = await on_logged_in()
+    await bot.send_message(
+        chat_id,
+        f"✅ Login ho gaya: **{me.first_name}**\n\n"
+        "💾 Koyeb par disk redeploy/restart pe reset ho sakti hai. Dobara QR se bachne ke liye "
+        "ye string Koyeb me environment variable `SESSION_STRING` me daal do:\n\n"
+        f"`{sess}`\n\n"
+        "⚠️ Ye aapke Telegram account ki chaabi hai - kisi ko mat dikhana. "
+        "Copy karke ye message delete kar do.",
+    )
+    await bot.send_message(chat_id, menu_text(), buttons=menu_buttons())
+
+
+async def handle_login_message(ev):
+    """Owner wrote to the bot while the user account is not logged in yet."""
+    if AWAIT["mode"] == "2fa" and LOGIN["twofa"] and not LOGIN["twofa"].done():
+        pw = ev.raw_text or ""
+        try:
+            await ev.delete()  # don't keep the password in chat
+        except Exception:
+            pass
+        LOGIN["twofa"].set_result(pw)
+        return
+    if LOGIN["task"] and not LOGIN["task"].done():
+        await ev.respond("📲 QR upar bheja hua hai, scan karo. (Naya chahiye to thodi der ruko, wo khud badlega.)")
+        return
+    LOGIN["task"] = asyncio.create_task(qr_login_flow(ev.chat_id))
+
+
+# ======================= Saved Messages backup (Koyeb disk is not permanent) =======================
+async def find_backups():
+    out = []
+    async for m in client.iter_messages("me", limit=50, filter=InputMessagesFilterDocument):
+        if m.file and m.file.name == BACKUP_NAME:
+            out.append(m)
+    return out
+
+
+async def restore_backup():
+    try:
+        found = await find_backups()
+        if not found:
+            return
+        raw = await found[0].download_media(file=bytes)
+        d = json.loads(raw.decode())
+        for k, v in (d.get("cfg") or {}).items():
+            if k not in SECRET_KEYS:
+                CFG[k] = v
+        st = d.get("state") or {}
+        DONE.update(st.get("done", []))
+        FAILED.update(st.get("failed", []))
+        save_cfg()
+        save_state()
+        BACKUP["dirty"] = False
+        log.info("state restored from Saved Messages backup (%d done links)", len(DONE))
+    except Exception:
+        log.exception("restore failed")
+
+
+async def backup_loop():
+    while True:
+        await asyncio.sleep(60)
+        if not BACKUP["dirty"]:
+            continue
+        BACKUP["dirty"] = False
+        try:
+            cfg = {k: v for k, v in CFG.items() if k not in SECRET_KEYS}
+            payload = json.dumps({"cfg": cfg, "state": {"done": sorted(DONE), "failed": sorted(FAILED)}}).encode()
+            old = await find_backups()
+            f = io.BytesIO(payload)
+            f.name = BACKUP_NAME
+            await client.send_file("me", f, caption="🗄 bot backup (auto) - delete mat karna",
+                                   force_document=True, silent=True)
+            if old:
+                await client.delete_messages("me", [m.id for m in old])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("backup failed")
+            BACKUP["dirty"] = True
+
+
+async def on_logged_in():
+    me = await client.get_me()
+    if not os.path.exists(STATE_FILE):
+        await restore_backup()
+    env_owner = os.environ.get("OWNER_ID", "").strip()
+    if env_owner.isdigit():
+        OWNER["id"] = int(env_owner)
+    elif OWNER["id"] is None:
+        OWNER["id"] = me.id
+    LOGIN["ok"] = True
+    log.info("user logged in as %s", me.first_name)
+    await client.get_dialogs(limit=500)
+    if not CFG.get("paused"):
+        running.set()
+    start_worker()
+    asyncio.create_task(backup_loop())
+    return me
+
+
+async def start_health_server():
+    """Tiny HTTP server so Koyeb's health check / uptime pinger has something to hit."""
+    port = int(os.environ.get("PORT", "8000"))
+
+    async def handle(reader, writer):
+        try:
+            await asyncio.wait_for(reader.read(1024), 2)
+        except Exception:
+            pass
+        try:
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n"
+                         b"Connection: close\r\n\r\nok")
+            await writer.drain()
+        except Exception:
+            pass
+        writer.close()
+
+    await asyncio.start_server(handle, "0.0.0.0", port)
+    log.info("health server on :%d", port)
 
 
 # ======================= helpers =======================
@@ -370,6 +566,22 @@ def spawn_delete(entity, ids):
     asyncio.create_task(_do())
 
 
+async def forward_file(m, b):
+    """Forward one message from the file bot chat to destination (no author, no caption). Returns dest msg ids."""
+    src = await client.get_input_entity(b)
+    dst = await client.get_input_entity(CFG["dest"])
+    res = await client(ForwardMessagesRequest(
+        from_peer=src, id=[m.id], to_peer=dst,
+        random_id=[random.randrange(-2 ** 63, 2 ** 63)],
+        drop_author=True, drop_media_captions=True,
+    ))
+    ids = []
+    for u in getattr(res, "updates", []) or []:
+        if isinstance(u, (UpdateNewChannelMessage, UpdateNewMessage)):
+            ids.append(u.message.id)
+    return ids
+
+
 async def run_link(post, b, p, ctx):
     """Process ONE link. Files stream in from the file bot and are downloaded + uploaded in parallel."""
     key = f"{b.lower()}:{p}"
@@ -379,7 +591,8 @@ async def run_link(post, b, p, ctx):
     junk, uploaded, touched = [], [], []
     raw_q, work_q = asyncio.Queue(), asyncio.Queue()
     n_workers = max(1, int(CFG.get("parallel", DEFAULT_PARALLEL)))
-    st = {"last": time.monotonic(), "accepted": 0, "promo": False, "seen": False}
+    st = {"last": time.monotonic(), "accepted": 0, "promo": False, "seen": False,
+          "first": False, "nofwd": False}
     had_header = bool(ctx["header"])
     promos = CFG.get("promos") or []
 
@@ -395,6 +608,20 @@ async def run_link(post, b, p, ctx):
         st["accepted"] += 1
         STATS["files_total"] += 1
         NOW["text"] = f"🔗 {b} (post #{post.id}) - {st['accepted']} files mili"
+        if CFG.get("forward", True) and not st["nofwd"]:
+            try:
+                ids = await forward_file(m, b)
+                if ids:
+                    uploaded.extend(ids)
+                    STATS["files_done"] += 1
+                    return
+                log.warning("forward gave no ids -> download+upload")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("forward failed (%s: %s) -> download+upload", type(e).__name__, e)
+                if "restrict" in type(e).__name__.lower() or "restrict" in str(e).lower():
+                    st["nofwd"] = True  # protected content: don't retry forwarding for this link
         await work_q.put(m)
 
     async def producer():
@@ -417,6 +644,11 @@ async def run_link(post, b, p, ctx):
                     break
                 continue
             st["seen"] = True
+            if CFG.get("skip_first", True) and not st["first"]:
+                st["first"] = True
+                st["promo"] = True  # first file is the promo -> a later 'skip last' must not drop a real file
+                log.info("skip_first: first file skipped, not downloaded (msg %s)", m.id)
+                continue
             if promos and await is_promo(m, promos):
                 log.info("promo skipped (msg %s)", m.id)
                 st["promo"] = True
@@ -572,6 +804,8 @@ def menu_text():
         f"📤 Destination: {CFG.get('dest_name', '❌ not set')}\n"
         f"🎯 Range: {rng}\n"
         f"🚫 Promo skip: {len(CFG.get('promos') or [])} saved\n"
+        f"⏭ Skip first file: {'ON' if CFG.get('skip_first', True) else 'OFF'}\n"
+        f"📨 Forward mode: {'ON' if CFG.get('forward', True) else 'OFF (download+upload)'}\n"
         f"✅ Done links: {len(DONE)}\n"
         f"🔴 Auto new posts: {'ON' if CFG.get('auto') else 'OFF'}"
     )
@@ -584,6 +818,7 @@ def menu_buttons():
         [B("🔍 Scan & Start", "go:scan")],
         [B("📊 Status", "q:status"), B("🔁 Retry failed", "q:retry")],
         [B(f"🔴 Auto new posts: {'ON' if CFG.get('auto') else 'OFF'}", "q:auto")],
+        [B(f"📨 Forward mode: {'ON' if CFG.get('forward', True) else 'OFF'}", "q:fwd")],
         [B(f"⚡ Parallel files: {CFG.get('parallel', DEFAULT_PARALLEL)}", "q:speed"), B("♻️ Reset downloaded", "rs:menu")],
     ]
 
@@ -624,11 +859,13 @@ def promo_view():
         f"Saved promos: {n}\n\n"
         "➕ Add dabake promo message (image + caption) bhejo ya file bot se forward karo. "
         "Aise files har link me skip hongi.\n\n"
+        "⏭ 'Skip first file' ON ho to file bot ki sabse pehli file kabhi download/forward nahi hogi.\n"
         "⏭ 'Skip last file' ON ho to har link ki aakhri file skip hogi "
         "(sirf tab jab koi saved promo match na ho)."
     )
     rows = [
         [B("➕ Add promo", "pr:add"), B("🗑 Clear all", "pr:clear")],
+        [B(f"⏭ Skip first file: {'ON' if CFG.get('skip_first', True) else 'OFF'}", "pr:first")],
         [B(f"⏭ Skip last file: {'ON' if CFG.get('skip_last') else 'OFF'}", "pr:last")],
         [B("🏠 Menu", "m:main")],
     ]
@@ -740,6 +977,9 @@ async def on_callback(ev):
     if not owner_only(ev):
         await ev.answer("Private bot", alert=True)
         return
+    if not LOGIN["ok"]:
+        await ev.answer("Pehle login karo: bot me /start bhejo", alert=True)
+        return
     d = ev.data.decode()
     AWAIT["mode"] = None
 
@@ -793,6 +1033,18 @@ async def on_callback(ev):
             save_cfg()
             text, rows = promo_view()
             await safe_edit(ev, text, rows)
+
+        elif d == "pr:first":
+            CFG["skip_first"] = not CFG.get("skip_first", True)
+            save_cfg()
+            text, rows = promo_view()
+            await safe_edit(ev, text, rows)
+
+        elif d == "q:fwd":
+            CFG["forward"] = not CFG.get("forward", True)
+            save_cfg()
+            await safe_edit(ev, menu_text() + "\n\n(Forward OFF = download + upload, forward ON = seedha forward, "
+                                              "block ho to apne aap download+upload)", menu_buttons())
 
         elif d == "pr:last":
             CFG["skip_last"] = not CFG.get("skip_last")
@@ -1006,8 +1258,15 @@ async def parse_post_ref(m):
 async def on_text(ev):
     if not ev.is_private:
         return
+    if OWNER["id"] is None:  # nobody set OWNER_ID -> first person to message the bot becomes the owner
+        OWNER["id"] = ev.sender_id
+        CFG["owner_id"] = ev.sender_id
+        save_cfg()
     if not owner_only(ev):
         await ev.respond("🔒 Ye private bot hai.")
+        return
+    if not LOGIN["ok"]:
+        await handle_login_message(ev)
         return
 
     mode = AWAIT["mode"]
@@ -1053,20 +1312,19 @@ async def on_text(ev):
 # ======================= main =======================
 async def main():
     os.makedirs(DL_DIR, exist_ok=True)
-    await login()
-    me = await client.get_me()
-    OWNER["id"] = me.id
-    log.info("user logged in as %s", me.first_name)
-    await client.get_dialogs(limit=500)
+    await start_health_server()
+    env_owner = os.environ.get("OWNER_ID", "").strip()
+    OWNER["id"] = int(env_owner) if env_owner.isdigit() else CFG.get("owner_id")
 
+    await client.connect()
     await bot.start(bot_token=CFG["bot_token"])
     bme = await bot.get_me()
 
-    if not CFG.get("paused"):
-        running.set()
-    start_worker()
-
-    log.info("READY -> open @%s in Telegram and press /start", bme.username)
+    if await client.is_user_authorized():
+        await on_logged_in()
+        log.info("READY -> open @%s in Telegram and press /start", bme.username)
+    else:
+        log.info("LOGIN PENDING -> open @%s in Telegram and press /start (QR wahin aayega)", bme.username)
     await asyncio.gather(client.run_until_disconnected(), bot.run_until_disconnected())
 
 
