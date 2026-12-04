@@ -66,3 +66,13 @@ python bot.py
 - Channel list 60s cache hoti hai, username ek baar resolve hota hai, scan flood par wahin se resume hota hai.
 
 Tuning (bot.py ke upar): `FWD_BATCH`, `FWD_GAP`, `ACTION_GAP`, `DELAY_BETWEEN_LINKS`. Font style band karna ho: `FANCY = False`.
+
+## Auto promo skip
+File bot ka promo har baar alag ho sakta hai, par hamesha 1 image + bada caption hota hai.
+Promo skip menu me **🖼 Auto: ON** ho to aisi file (image + caption `📏 Min` akshar ya zyada) apne aap skip hoti hai.
+Min badalne ke liye 📏 button dabao (60 / 100 / 150 / 250 / 400). Normal files ke caption se bada rakho.
+
+## Keep caption (🏷)
+Asli files par hamesha ek hi caption hota hai (default: `premium on @desimembershiprobot`).
+Promo skip menu me **🏷 Caption: ON** ho to: wahi caption ya bina caption = asli file, **koi bhi aur caption = promo, skip**.
+Caption badalna ho to **✏️ Set caption** dabake naya bhejo.

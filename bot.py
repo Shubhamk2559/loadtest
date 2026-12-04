@@ -62,6 +62,10 @@ FLOOD_EXTRA = 2           # extra seconds added on top of every flood wait
 FLOOD_RETRIES = 12        # how many times one call is retried after flood waits
 PROMO_CAPTION_SIMILARITY = 0.85
 PROMO_HASH_DISTANCE = 10  # of 64 bits
+AUTO_PROMO_MIN = 100      # auto promo: image + caption with at least this many characters
+PROMO_LENS = [60, 100, 150, 250, 400]
+KEEP_CAPTION = "premium on @desimembershiprobot"  # default: real files carry exactly this caption
+KEEP_SIMILARITY = 0.9
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("backup")
@@ -582,6 +586,28 @@ def dhash_bytes(data):
         return None
 
 
+def keep_caption_skip(m):
+    """Keep-caption rule: every real file has the caption KEEP_CAPTION (or none).
+    Any OTHER caption = promo -> skip."""
+    if not CFG.get("keep_on", True):
+        return False
+    cap = re.sub(r"[^\w@]+", " ", (m.raw_text or "").lower()).strip()
+    if not cap:
+        return False  # no caption -> real file
+    want = re.sub(r"[^\w@]+", " ", str(CFG.get("keep_caption") or KEEP_CAPTION).lower()).strip()
+    return difflib.SequenceMatcher(None, cap, want).ratio() < KEEP_SIMILARITY
+
+
+def is_auto_promo(m):
+    """Promo that changes every time but always looks the same: ONE image + a long caption."""
+    if not CFG.get("auto_promo", True):
+        return False
+    is_img = bool(m.photo) or bool(m.document and (m.document.mime_type or "").startswith("image/"))
+    if not is_img:
+        return False
+    return len((m.raw_text or "").strip()) >= int(CFG.get("promo_len", AUTO_PROMO_MIN))
+
+
 async def is_promo(m, promos):
     cap = norm(m.raw_text)
     if m.photo:
@@ -891,6 +917,14 @@ async def run_link(post, b, p, ctx):
                 st["promo"] = True  # first file is the promo -> a later 'skip last' must not drop a real file
                 log.info("skip_first: first file skipped, not downloaded (msg %s)", m.id)
                 continue
+            if keep_caption_skip(m):
+                log.info("other caption -> promo skipped (msg %s): %.40s", m.id, (m.raw_text or "").replace("\n", " "))
+                st["promo"] = True
+                continue
+            if is_auto_promo(m):
+                log.info("auto promo skipped (msg %s, image + %d chars caption)", m.id, len((m.raw_text or "").strip()))
+                st["promo"] = True
+                continue
             if promos and await is_promo(m, promos):
                 log.info("promo skipped (msg %s)", m.id)
                 st["promo"] = True
@@ -1128,13 +1162,18 @@ def promo_view(note=None):
         kv("💾", "saved", len(CFG.get("promos") or [])),
         kv("⏭", "skip first", "ON" if CFG.get("skip_first", True) else "OFF"),
         kv("⏮", "skip last", "ON" if CFG.get("skip_last") else "OFF"),
+        kv("🏷", "keep caption", f"{'ON' if CFG.get('keep_on', True) else 'OFF'} · {str(CFG.get('keep_caption') or KEEP_CAPTION)[:40]}"),
+        kv("🖼", "auto promo", f"{'ON' if CFG.get('auto_promo', True) else 'OFF'} · {CFG.get('promo_len', AUTO_PROMO_MIN)}+ chars"),
     ]
     text = card("🚫", "Promo skip", lines,
-                note or "Add: promo (image + caption) forward karo.\nFirst / Last ON = us number ki file skip.")
+                note or "Keep caption: sirf wahi caption (ya bina caption) wali file rahegi, baaki skip.\nAuto: image + lamba caption = promo.")
     rows = [
         [bt("➕", "add", "pr:add"), bt("🗑", "clear", "pr:clear")],
         [B(f"⏭ {sc('first')}: {onoff(CFG.get('skip_first', True))}", "pr:first"),
          B(f"⏮ {sc('last')}: {onoff(CFG.get('skip_last'))}", "pr:last")],
+        [B(f"🏷 {sc('caption')}: {onoff(CFG.get('keep_on', True))}", "pr:keep"), bt("✏️", "set caption", "pr:keepset")],
+        [B(f"🖼 {sc('auto')}: {onoff(CFG.get('auto_promo', True))}", "pr:auto"),
+         B(f"📏 {sc('min')}: {CFG.get('promo_len', AUTO_PROMO_MIN)}", "pr:len")],
         foot(),
     ]
     return text, rows
@@ -1330,6 +1369,32 @@ async def on_callback(ev):
             CFG["skip_last"] = not CFG.get("skip_last")
             save_cfg()
             text, rows = promo_view()
+            await safe_edit(ev, text, rows)
+
+        elif d == "pr:keep":
+            CFG["keep_on"] = not CFG.get("keep_on", True)
+            save_cfg()
+            text, rows = promo_view()
+            await safe_edit(ev, text, rows)
+
+        elif d == "pr:keepset":
+            AWAIT["mode"] = "keepcap"
+            await safe_edit(ev, card("🏷", "Keep caption",
+                                     [kv("✅", "abhi", CFG.get("keep_caption") or KEEP_CAPTION)],
+                                     "Wo caption bhejo jo har asli file par hota hai."),
+                            cancel_row("pr:menu"))
+
+        elif d == "pr:auto":
+            CFG["auto_promo"] = not CFG.get("auto_promo", True)
+            save_cfg()
+            text, rows = promo_view()
+            await safe_edit(ev, text, rows)
+
+        elif d == "pr:len":
+            cur = int(CFG.get("promo_len", AUTO_PROMO_MIN))
+            CFG["promo_len"] = PROMO_LENS[(PROMO_LENS.index(cur) + 1) % len(PROMO_LENS)] if cur in PROMO_LENS else PROMO_LENS[0]
+            save_cfg()
+            text, rows = promo_view("Min = caption me kam se kam itne akshar. Normal files ke caption se bada rakho.")
             await safe_edit(ev, text, rows)
 
         elif d == "q:fwd":
@@ -1581,6 +1646,20 @@ async def on_text(ev):
         AWAIT["mode"] = None
         kind = "image + caption" if h is not None and cap else ("image" if h is not None else "caption")
         text, rows = promo_view(f"✅ Promo save hua ({esc(kind)}).")
+        await ev.respond(text, buttons=rows)
+        return
+
+    if mode == "keepcap":
+        txt = (ev.raw_text or "").strip()
+        if len(txt) < 3:
+            await ev.respond(card("❌", "Caption", note="Kam se kam 3 akshar ka caption bhejo."),
+                             buttons=cancel_row("pr:menu"))
+            return
+        CFG["keep_caption"] = txt
+        CFG["keep_on"] = True
+        save_cfg()
+        AWAIT["mode"] = None
+        text, rows = promo_view("✅ Caption save hua. Isse alag caption wali file skip hogi.")
         await ev.respond(text, buttons=rows)
         return
 
