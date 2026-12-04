@@ -34,7 +34,7 @@ from telethon import Button, TelegramClient, events, utils
 from telethon.errors import (FloodWaitError, MessageNotModifiedError, PasswordHashInvalidError,
                              SessionPasswordNeededError, SlowModeWaitError)
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import ForwardMessagesRequest
+from telethon.tl.functions.messages import ForwardMessagesRequest, StartBotRequest
 from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.types import InputMessagesFilterDocument, UpdateNewChannelMessage, UpdateNewMessage
 
@@ -54,6 +54,7 @@ DEFAULT_PARALLEL = 4      # files downloaded+uploaded at the same time (change f
 FIRST_REPLY_TIMEOUT = 60  # seconds to wait for the file bot's first file
 IDLE_TIMEOUT = 15         # stop collecting after this many idle seconds
 HARD_TIMEOUT = 1800
+USE_STARTBOT = True       # open links like a real click (StartBotRequest); falls back to plain "/start" text
 DELAY_BETWEEN_LINKS = 3   # base gap between links (grows automatically after a flood wait)
 FWD_BATCH = 20            # files forwarded in ONE request (fewer requests = fewer flood waits)
 FWD_GAP = 0.6             # seconds of pause per forwarded file (pacing)
@@ -302,6 +303,34 @@ async def action_slot(extra=0.0):
             await asyncio.sleep(wait)
         gap = (ACTION_GAP + extra) * pace_factor() * random.uniform(0.9, 1.3)
         ACTION["next"] = time.monotonic() + gap
+
+
+STARTBOT = {"fails": 0}
+
+
+async def start_link(b, p):
+    """Open a file-bot link. Preferred: StartBotRequest (what a real link click sends).
+    Fallback: plain "/start <payload>" message. Returns the id of our own message (for cleanup) or None."""
+    if USE_STARTBOT and STARTBOT["fails"] < 3:
+        async def call():
+            ent = await client.get_input_entity(b)
+            return await client(StartBotRequest(bot=ent, peer=ent,
+                                                random_id=random.randrange(-2**62, 2**62), start_param=p))
+        try:
+            res = await flood_safe(call, "start bot")
+            STARTBOT["fails"] = 0
+            for u in getattr(res, "updates", None) or []:
+                if type(u).__name__ == "UpdateMessageID":
+                    return u.id
+            return None
+        except (FloodWaitError, SlowModeWaitError):
+            raise
+        except Exception as e:
+            STARTBOT["fails"] += 1
+            log.warning("StartBotRequest failed (%s: %s) -> plain /start (%d/3)",
+                        type(e).__name__, str(e)[:60], STARTBOT["fails"])
+    sent = await flood_safe(lambda: client.send_message(b, f"/start {p}", parse_mode=None), "send /start")
+    return sent.id
 
 
 async def flood_safe(make_call, what="call", pace=True, weight=0.0, retries=FLOOD_RETRIES):
@@ -924,8 +953,9 @@ async def run_link(post, b, p, ctx):
 
     async def producer():
         t0 = time.monotonic()
-        sent = await flood_safe(lambda: client.send_message(b, f"/start {p}", parse_mode=None), "send /start")
-        junk.append(sent.id)
+        sid = await start_link(b, p)
+        if sid:
+            junk.append(sid)
         st["last"] = time.monotonic()
         held = None
         while True:
