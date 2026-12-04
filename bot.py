@@ -19,6 +19,7 @@ Env vars (Koyeb): API_ID, API_HASH, BOT_TOKEN, OWNER_ID (your numeric Telegram i
 """
 import asyncio
 import difflib
+import html
 import io
 import json
 import logging
@@ -30,7 +31,8 @@ import sys
 import time
 
 from telethon import Button, TelegramClient, events, utils
-from telethon.errors import MessageNotModifiedError, PasswordHashInvalidError, SessionPasswordNeededError
+from telethon.errors import (FloodWaitError, MessageNotModifiedError, PasswordHashInvalidError,
+                             SessionPasswordNeededError, SlowModeWaitError)
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import ForwardMessagesRequest
 from telethon.tl.functions.updates import GetStateRequest
@@ -52,7 +54,12 @@ DEFAULT_PARALLEL = 4      # files downloaded+uploaded at the same time (change f
 FIRST_REPLY_TIMEOUT = 60  # seconds to wait for the file bot's first file
 IDLE_TIMEOUT = 15         # stop collecting after this many idle seconds
 HARD_TIMEOUT = 1800
-DELAY_BETWEEN_LINKS = 1
+DELAY_BETWEEN_LINKS = 3   # base gap between links (grows automatically after a flood wait)
+FWD_BATCH = 20            # files forwarded in ONE request (fewer requests = fewer flood waits)
+FWD_GAP = 0.6             # seconds of pause per forwarded file (pacing)
+ACTION_GAP = 1.1          # min seconds between two "action" calls (send / delete / forward)
+FLOOD_EXTRA = 2           # extra seconds added on top of every flood wait
+FLOOD_RETRIES = 12        # how many times one call is retried after flood waits
 PROMO_CAPTION_SIMILARITY = 0.85
 PROMO_HASH_DISTANCE = 10  # of 64 bits
 
@@ -124,10 +131,16 @@ def _session_string():
         return ""
 
 
+# user client: short flood waits are slept by Telethon itself (we see them through a log hook),
+# long ones (> 1 hour) are raised and handled by flood_safe() below.
 client = TelegramClient(StringSession(_session_string()), CFG["api_id"], CFG["api_hash"],
-                        flood_sleep_threshold=3600, connection_retries=-1, retry_delay=2)
+                        flood_sleep_threshold=3600, connection_retries=-1, retry_delay=2,
+                        base_logger="telethon.user")
+# control bot: never sleep for long inside a button press - we handle it ourselves
 bot = TelegramClient(BOT_SESSION, CFG["api_id"], CFG["api_hash"],
-                     flood_sleep_threshold=3600, connection_retries=-1, retry_delay=2)
+                     flood_sleep_threshold=20, connection_retries=-1, retry_delay=2,
+                     base_logger="telethon.bot")
+bot.parse_mode = "html"
 
 OWNER = {"id": None}
 link_q: asyncio.Queue = asyncio.Queue()
@@ -153,15 +166,156 @@ def is_idle():
     return STATS["links_done"] + STATS["links_failed"] >= STATS["links_total"] and not CURRENT
 
 
+# ======================= style helpers (one look everywhere) =======================
+FANCY = True              # False = plain text labels instead of ꜱᴍᴀʟʟ ᴄᴀᴘꜱ
+DIV = "━" * 18            # same line in every message -> same bubble width, buttons line up with it
+
+_SC = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ")
+
+
+def esc(t):
+    return html.escape(str(t), quote=False)
+
+
+def sc(t):
+    """ꜱᴍᴀʟʟ ᴄᴀᴘꜱ label."""
+    return str(t).lower().translate(_SC) if FANCY else str(t)
+
+
+def bold_sans(t):
+    """𝗕𝗼𝗹𝗱 𝗦𝗮𝗻𝘀 title."""
+    if not FANCY:
+        return str(t)
+    out = []
+    for ch in str(t):
+        if "A" <= ch <= "Z":
+            out.append(chr(0x1D5D4 + ord(ch) - 65))
+        elif "a" <= ch <= "z":
+            out.append(chr(0x1D5EE + ord(ch) - 97))
+        elif "0" <= ch <= "9":
+            out.append(chr(0x1D7EC + ord(ch) - 48))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def kv(icon, label, value):
+    return f"{icon} {sc(label)} › <code>{esc(value)}</code>"
+
+
+def card(icon, title, lines=(), note=None):
+    """Title + divider + lines + divider (+ short instruction). Every screen uses this."""
+    out = [f"{icon} <b>{bold_sans(str(title).upper())}</b>", DIV]
+    if lines:
+        out += list(lines)
+        out.append(DIV)
+    if note:
+        out.append(f"<blockquote>{note}</blockquote>")
+    return "\n".join(out)
+
+
+# ======================= flood control =======================
+# Idea: (1) never hammer Telegram (pacing + batch forward), (2) when a flood wait still happens,
+# pause every NEW action until it is over, show it live in Status, retry - never fail the link
+# because of it, (3) slow down automatically after a flood and speed up again slowly.
+FLOOD = {"until": 0.0, "what": "", "count": 0, "pace": 1.0}
+SAFE_LEVELS = [("Normal", 1.0), ("Slow", 2.0), ("Slowest", 4.0)]
+ACTION = {"next": 0.0}
+ACTION_LOCK = asyncio.Lock()
+
+
+def safe_level():
+    i = int(CFG.get("safe", 0) or 0)
+    return i if 0 <= i < len(SAFE_LEVELS) else 0
+
+
+def pace_factor():
+    return FLOOD["pace"] * SAFE_LEVELS[safe_level()][1]
+
+
+def flood_left():
+    return max(0.0, FLOOD["until"] - time.monotonic())
+
+
+def fmt_secs(sec):
+    sec = int(sec)
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def note_flood(seconds, what):
+    now = time.monotonic()
+    new_flood = now >= FLOOD["until"]
+    FLOOD["until"] = max(FLOOD["until"], now + int(seconds) + FLOOD_EXTRA)
+    FLOOD["what"] = what
+    FLOOD["count"] += 1
+    if new_flood:  # several parallel calls hit the same flood -> slow down only once
+        FLOOD["pace"] = min(FLOOD["pace"] * 1.5, 6.0)
+    log.warning("FLOOD WAIT %ss on %s -> pausing new actions (pace x%.1f)", seconds, what, pace_factor())
+
+
+class _FloodSleepHook(logging.Handler):
+    """Telethon sleeps short flood waits silently; this makes them visible (and pauses our own calls)."""
+    _re = re.compile(r"Sleeping for (\d+)s.*?on (\w+) flood wait")
+
+    def emit(self, record):
+        try:
+            m = self._re.search(record.getMessage())
+            if m:
+                note_flood(int(m.group(1)), m.group(2))
+        except Exception:
+            pass
+
+
+logging.getLogger("telethon.user").addHandler(_FloodSleepHook())
+
+
+async def flood_gate():
+    """Return only when no flood wait is active."""
+    while True:
+        left = flood_left()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(left, 5))
+
+
+async def action_slot(extra=0.0):
+    """Global spacing between 'action' calls (send / forward / delete), shared by all workers."""
+    async with ACTION_LOCK:
+        wait = ACTION["next"] - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        gap = (ACTION_GAP + extra) * pace_factor() * random.uniform(0.9, 1.3)
+        ACTION["next"] = time.monotonic() + gap
+
+
+async def flood_safe(make_call, what="call", pace=True, weight=0.0, retries=FLOOD_RETRIES):
+    """Run `await make_call()` politely: wait out active floods, space calls, retry after a flood wait."""
+    floods = 0
+    while True:
+        await flood_gate()
+        if pace:
+            await action_slot(weight)
+        try:
+            res = await make_call()
+            FLOOD["pace"] = max(1.0, FLOOD["pace"] * 0.95)  # calm again -> speed up slowly
+            return res
+        except (FloodWaitError, SlowModeWaitError) as e:
+            floods += 1
+            note_flood(getattr(e, "seconds", 30), what)
+            if floods > retries:
+                raise
+
+
 # ======================= QR login (inside Telegram, sent by the control bot) =======================
 LOGIN = {"ok": False, "task": None, "twofa": None}
 
-QR_CAPTION = (
-    "📲 **Telegram login (QR)**\n\n"
-    "Kisi doosre device se scan karo:\n"
-    "Telegram → Settings → Devices → Link Desktop Device\n\n"
-    "QR har ~30 sec me apne aap badlega."
-)
+QR_CAPTION = card("📲", "Login QR", note="Doosre device se scan karo:\nSettings → Devices → Link Desktop Device\nQR ~30s me khud badlega.")
 
 
 def qr_png(url):
@@ -175,8 +329,7 @@ def qr_png(url):
 
 
 async def ask_2fa(chat_id):
-    await bot.send_message(chat_id, "🔐 Is account par 2-step verification hai.\n"
-                                    "Password yahan bhejo (bhejte hi message delete ho jayega).")
+    await bot.send_message(chat_id, card("🔐", "2-step password", note="Password bhejo (turant delete ho jayega)."))
     while True:
         LOGIN["twofa"] = asyncio.get_running_loop().create_future()
         AWAIT["mode"] = "2fa"
@@ -227,7 +380,7 @@ async def qr_login_flow(chat_id):
     except Exception as e:
         log.exception("QR login failed")
         try:
-            await bot.send_message(chat_id, f"❌ Login fail hua: {e}\n\n/start dabake dobara try karo.")
+            await bot.send_message(chat_id, f"❌ Login fail: {esc(e)}\n/start dabake dobara try karo.")
         except Exception:
             pass
 
@@ -239,12 +392,10 @@ async def finish_login(chat_id):
     me = await on_logged_in()
     await bot.send_message(
         chat_id,
-        f"✅ Login ho gaya: **{me.first_name}**\n\n"
-        "💾 Koyeb par disk redeploy/restart pe reset ho sakti hai. Dobara QR se bachne ke liye "
-        "ye string Koyeb me environment variable `SESSION_STRING` me daal do:\n\n"
-        f"`{sess}`\n\n"
-        "⚠️ Ye aapke Telegram account ki chaabi hai - kisi ko mat dikhana. "
-        "Copy karke ye message delete kar do.",
+        card("✅", "Login ho gaya", [kv("👤", "account", me.first_name)],
+             note="Dobara QR se bachne ke liye ye string Koyeb env <code>SESSION_STRING</code> me daalo. "
+                  "Ye account ki chaabi hai - kisi ko mat dikhao, copy karke message delete karo.")
+        + f"\n\n<code>{esc(sess)}</code>",
     )
     await bot.send_message(chat_id, menu_text(), buttons=menu_buttons())
 
@@ -260,18 +411,20 @@ async def handle_login_message(ev):
         LOGIN["twofa"].set_result(pw)
         return
     if LOGIN["task"] and not LOGIN["task"].done():
-        await ev.respond("📲 QR upar bheja hua hai, scan karo. (Naya chahiye to thodi der ruko, wo khud badlega.)")
+        await ev.respond("📲 QR upar bheja hai, scan karo (khud badlega).")
         return
     LOGIN["task"] = asyncio.create_task(qr_login_flow(ev.chat_id))
 
 
 # ======================= Saved Messages backup (Koyeb disk is not permanent) =======================
 async def find_backups():
-    out = []
-    async for m in client.iter_messages("me", limit=50, filter=InputMessagesFilterDocument):
-        if m.file and m.file.name == BACKUP_NAME:
-            out.append(m)
-    return out
+    async def _list():
+        out = []
+        async for m in client.iter_messages("me", limit=50, filter=InputMessagesFilterDocument):
+            if m.file and m.file.name == BACKUP_NAME:
+                out.append(m)
+        return out
+    return await flood_safe(_list, "backup list", pace=False)
 
 
 async def restore_backup():
@@ -279,7 +432,7 @@ async def restore_backup():
         found = await find_backups()
         if not found:
             return
-        raw = await found[0].download_media(file=bytes)
+        raw = await flood_safe(lambda: found[0].download_media(file=bytes), "backup restore", pace=False)
         d = json.loads(raw.decode())
         for k, v in (d.get("cfg") or {}).items():
             if k not in SECRET_KEYS:
@@ -297,7 +450,7 @@ async def restore_backup():
 
 async def backup_loop():
     while True:
-        await asyncio.sleep(60)
+        await asyncio.sleep(120)
         if not BACKUP["dirty"]:
             continue
         BACKUP["dirty"] = False
@@ -305,12 +458,14 @@ async def backup_loop():
             cfg = {k: v for k, v in CFG.items() if k not in SECRET_KEYS}
             payload = json.dumps({"cfg": cfg, "state": {"done": sorted(DONE), "failed": sorted(FAILED)}}).encode()
             old = await find_backups()
-            f = io.BytesIO(payload)
-            f.name = BACKUP_NAME
-            await client.send_file("me", f, caption="🗄 bot backup (auto) - delete mat karna",
-                                   force_document=True, silent=True)
+            def _file():
+                f = io.BytesIO(payload)
+                f.name = BACKUP_NAME
+                return f
+            await flood_safe(lambda: client.send_file("me", _file(), caption="🗄 bot backup (auto) - delete mat karna",
+                                                     force_document=True, silent=True), "backup send")
             if old:
-                await client.delete_messages("me", [m.id for m in old])
+                await flood_safe(lambda: client.delete_messages("me", [m.id for m in old]), "backup delete")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -330,10 +485,13 @@ async def on_logged_in():
     LOGIN["ok"] = True
     log.info("user logged in as %s", me.first_name)
     try:
-        await client(GetStateRequest())  # start receiving updates (needed after QR login)
+        await flood_safe(lambda: client(GetStateRequest()), "get_state", pace=False)  # needed after QR login
     except Exception:
         log.exception("get_state failed")
-    await client.get_dialogs(limit=500)
+    try:
+        await flood_safe(lambda: client.get_dialogs(limit=500), "dialogs", pace=False)
+    except Exception:
+        log.exception("get_dialogs failed")
     if not CFG.get("paused"):
         running.set()
     start_worker()
@@ -449,11 +607,21 @@ async def is_promo(m, promos):
 
 
 # ======================= destination: header + files =======================
+ENT = {}
+
+
+async def get_ent(x):
+    """Resolve a peer once and keep it (every ResolveUsername is a flood-wait risk)."""
+    if x not in ENT:
+        ENT[x] = await flood_safe(lambda: client.get_input_entity(x), "resolve", pace=False)
+    return ENT[x]
+
+
 async def album_messages(post):
     if not post.grouped_id:
         return [post]
     ids = list(range(max(1, post.id - 10), post.id + 11))
-    msgs = await client.get_messages(CFG["source"], ids=ids)
+    msgs = await flood_safe(lambda: client.get_messages(CFG["source"], ids=ids), "get_messages", pace=False)
     album = [m for m in msgs if m and m.grouped_id == post.grouped_id]
     return sorted(album, key=lambda m: m.id) or [post]
 
@@ -463,9 +631,12 @@ async def send_header(post):
     album = await album_messages(post)
     ids = [m.id for m in album]
     try:
-        res = await client.forward_messages(CFG["dest"], ids, from_peer=CFG["source"])
+        res = await flood_safe(lambda: client.forward_messages(CFG["dest"], ids, from_peer=CFG["source"]),
+                               "forward header", weight=len(ids) * FWD_GAP)
         res = res if isinstance(res, list) else [res]
         return [m.id for m in res if m]
+    except asyncio.CancelledError:
+        raise
     except Exception as e:
         log.warning("forward failed (%s) -> copying the post instead", e)
 
@@ -474,15 +645,17 @@ async def send_header(post):
     try:
         media = [m for m in album if m.photo or m.document]
         if media:
-            paths = [await client.download_media(m, file=work + "/") for m in media]
+            paths = [await flood_safe(lambda m=m: client.download_media(m, file=work + "/"), "download", pace=False)
+                     for m in media]
             caps = [m.text or "" for m in media]
             if len(paths) == 1:
-                sent = await client.send_file(CFG["dest"], paths[0], caption=caps[0])
+                sent = await flood_safe(lambda: client.send_file(CFG["dest"], paths[0], caption=caps[0]), "send header")
             else:
-                sent = await client.send_file(CFG["dest"], paths, caption=caps)
+                sent = await flood_safe(lambda: client.send_file(CFG["dest"], paths, caption=caps), "send header")
         else:
-            sent = await client.send_message(CFG["dest"], post.text or "(post)",
-                                             formatting_entities=post.entities, link_preview=False)
+            sent = await flood_safe(lambda: client.send_message(CFG["dest"], post.text or "(post)",
+                                                                formatting_entities=post.entities,
+                                                                link_preview=False), "send header")
         sent = sent if isinstance(sent, list) else [sent]
         return [m.id for m in sent]
     finally:
@@ -500,7 +673,7 @@ def make_progress(msg_id, icon, name):
     def cb(cur, total):
         now = time.monotonic()
         speed = cur / max(now - t0, 0.1) / 1e6
-        CURRENT[msg_id] = f"{icon} {name[:30]} {cur * 100 / max(total, 1):.0f}% ({speed:.1f} MB/s)"
+        CURRENT[msg_id] = f"{icon} {name[:24]} {cur * 100 / max(total, 1):.0f}% · {speed:.1f} MB/s"
         if now - last["t"] > 10 or cur == total:
             last["t"] = now
             log.info(CURRENT[msg_id])
@@ -515,21 +688,32 @@ async def download_one(m):
     work = work_dir(m)
     os.makedirs(work, exist_ok=True)
     name = file_name(m)
-    for attempt in range(3):
+    errors = floods = 0
+    while errors < 3:
+        await flood_gate()
         try:
             path = await client.download_media(m, file=work + "/", progress_callback=make_progress(m.id, "⬇️", name))
             if path:
                 thumb = None
                 if m.document and m.document.thumbs:
                     try:
-                        thumb = await client.download_media(m, file=os.path.join(work, "thumb.jpg"), thumb=-1)
+                        thumb = await flood_safe(
+                            lambda: client.download_media(m, file=os.path.join(work, "thumb.jpg"), thumb=-1),
+                            "thumb", pace=False)
                     except Exception:
                         thumb = None
                 return {"path": path, "thumb": thumb, "name": name}
+            errors += 1
         except asyncio.CancelledError:
             raise
+        except (FloodWaitError, SlowModeWaitError) as e:
+            floods += 1
+            note_flood(getattr(e, "seconds", 30), "download")  # waiting is not a failure
+            if floods > FLOOD_RETRIES:
+                raise
         except Exception:
-            log.exception("download failed (attempt %d)", attempt + 1)
+            errors += 1
+            log.exception("download failed (attempt %d)", errors)
             await asyncio.sleep(5)
     raise RuntimeError(f"download failed: {name}")
 
@@ -537,7 +721,10 @@ async def download_one(m):
 async def upload_one(m, info):
     is_video = bool(m.video)
     attrs = m.document.attributes if m.document else None
-    for attempt in range(3):
+    errors = floods = 0
+    while errors < 3:
+        await flood_gate()
+        await action_slot()  # spaces the starts of uploads, so sends don't arrive in one burst
         try:
             return await client.send_file(
                 CFG["dest"], info["path"],
@@ -551,50 +738,64 @@ async def upload_one(m, info):
             )
         except asyncio.CancelledError:
             raise
+        except (FloodWaitError, SlowModeWaitError) as e:
+            floods += 1
+            note_flood(getattr(e, "seconds", 30), "upload")  # waiting is not a failure
+            if floods > FLOOD_RETRIES:
+                raise
         except Exception:
-            log.exception("upload failed (attempt %d)", attempt + 1)
+            errors += 1
+            log.exception("upload failed (attempt %d)", errors)
             await asyncio.sleep(5)
     raise RuntimeError(f"upload failed: {info['name']}")
 
 
 def spawn_delete(entity, ids):
-    """Fire-and-forget delete (also used while being cancelled)."""
+    """Fire-and-forget delete (also used while being cancelled). Chunks of 100, flood-safe."""
     ids = [i for i in ids if i]
     if not ids:
         return
 
     async def _do():
         try:
-            await client.delete_messages(entity, ids)
+            for i in range(0, len(ids), 100):
+                chunk = ids[i:i + 100]
+                await flood_safe(lambda c=chunk: client.delete_messages(entity, c), "delete")
         except Exception:
             log.exception("delete failed")
     asyncio.create_task(_do())
 
 
-async def forward_file(m, b):
-    """Forward one message from the file bot chat to destination (no author, no caption). Returns dest msg ids."""
-    src = await client.get_input_entity(b)
-    dst = await client.get_input_entity(CFG["dest"])
-    res = await client(ForwardMessagesRequest(
-        from_peer=src, id=[m.id], to_peer=dst,
-        random_id=[random.randrange(-2 ** 63, 2 ** 63)],
-        drop_author=True, drop_media_captions=True,
-    ))
-    ids = []
+async def forward_batch(msgs, b):
+    """Forward several messages from the file-bot chat to destination in ONE request
+    (no author, no caption). Returns the new destination message ids."""
+    src = await get_ent(b)
+    dst = await get_ent(CFG["dest"])
+    ids = [m.id for m in msgs]
+
+    async def call():
+        return await client(ForwardMessagesRequest(
+            from_peer=src, id=ids, to_peer=dst,
+            random_id=[random.randrange(-2 ** 63, 2 ** 63) for _ in ids],
+            drop_author=True, drop_media_captions=True,
+        ))
+    res = await flood_safe(call, "forward", weight=len(ids) * FWD_GAP)
+    out = []
     for u in getattr(res, "updates", []) or []:
         if isinstance(u, (UpdateNewChannelMessage, UpdateNewMessage)):
-            ids.append(u.message.id)
-    return ids
+            out.append(u.message.id)
+    return out
 
 
 async def run_link(post, b, p, ctx):
-    """Process ONE link. Files stream in from the file bot and are downloaded + uploaded in parallel."""
+    """Process ONE link. Files stream in from the file bot; they are forwarded in small batches
+    (or downloaded + uploaded in parallel when forwarding is blocked)."""
     key = f"{b.lower()}:{p}"
-    NOW["text"] = f"🔗 {b} (post #{post.id}) - files aa rahi hain"
+    NOW["text"] = f"🔗 {b} · post #{post.id} · files aa rahi hain"
     log.info("opening %s start=%s", b, p)
 
     junk, uploaded, touched = [], [], []
-    raw_q, work_q = asyncio.Queue(), asyncio.Queue()
+    raw_q, work_q, fwd_q = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
     n_workers = max(1, int(CFG.get("parallel", DEFAULT_PARALLEL)))
     st = {"last": time.monotonic(), "accepted": 0, "promo": False, "seen": False,
           "first": False, "nofwd": False}
@@ -612,26 +813,58 @@ async def run_link(post, b, p, ctx):
             ctx["header"] = await send_header(post)  # original post goes first
         st["accepted"] += 1
         STATS["files_total"] += 1
-        NOW["text"] = f"🔗 {b} (post #{post.id}) - {st['accepted']} files mili"
+        NOW["text"] = f"🔗 {b} · post #{post.id} · {st['accepted']} files mili"
         if CFG.get("forward", True) and not st["nofwd"]:
-            try:
-                ids = await forward_file(m, b)
-                if ids:
-                    uploaded.extend(ids)
-                    STATS["files_done"] += 1
-                    return
-                log.warning("forward gave no ids -> download+upload")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                log.warning("forward failed (%s: %s) -> download+upload", type(e).__name__, e)
-                if "restrict" in type(e).__name__.lower() or "restrict" in str(e).lower():
-                    st["nofwd"] = True  # protected content: don't retry forwarding for this link
-        await work_q.put(m)
+            await fwd_q.put(m)
+        else:
+            await work_q.put(m)
+
+    async def send_batch(batch):
+        if st["nofwd"]:  # forwarding already known to be blocked for this link
+            for m in batch:
+                await work_q.put(m)
+            return
+        try:
+            ids = await forward_batch(batch, b)
+            if ids:
+                uploaded.extend(ids)
+                STATS["files_done"] += len(ids)
+                if len(ids) < len(batch):
+                    log.warning("forwarded %d of %d files", len(ids), len(batch))
+                return
+            log.warning("forward gave no ids -> download+upload")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("forward failed (%s: %s) -> download+upload", type(e).__name__, e)
+            if "restrict" in type(e).__name__.lower() or "restrict" in str(e).lower():
+                st["nofwd"] = True  # protected content: don't retry forwarding for this link
+        for m in batch:
+            await work_q.put(m)
+
+    async def forwarder():
+        try:
+            end = False
+            while not end:
+                first = await fwd_q.get()
+                if first is None:
+                    break
+                batch = [first]
+                await asyncio.sleep(0.7)  # short window: a burst of files goes out as ONE request
+                while len(batch) < FWD_BATCH and not fwd_q.empty():
+                    nxt = fwd_q.get_nowait()
+                    if nxt is None:
+                        end = True
+                        break
+                    batch.append(nxt)
+                await send_batch(batch)
+        finally:
+            for _ in range(n_workers):
+                work_q.put_nowait(None)
 
     async def producer():
         t0 = time.monotonic()
-        sent = await client.send_message(b, f"/start {p}")
+        sent = await flood_safe(lambda: client.send_message(b, f"/start {p}", parse_mode=None), "send /start")
         junk.append(sent.id)
         st["last"] = time.monotonic()
         held = None
@@ -640,6 +873,10 @@ async def run_link(post, b, p, ctx):
                 m = await asyncio.wait_for(raw_q.get(), timeout=1)
             except asyncio.TimeoutError:
                 now = time.monotonic()
+                if flood_left() > 0:  # flood wait time never counts as "idle" / "hard timeout"
+                    st["last"] = now
+                    t0 += 1
+                    continue
                 idle = now - st["last"]
                 if now - t0 > HARD_TIMEOUT:
                     break
@@ -669,8 +906,7 @@ async def run_link(post, b, p, ctx):
                 await accept(held)  # a real promo was already found -> this one is a real file
             else:
                 log.info("skip_last: dropping last file")
-        for _ in range(n_workers):
-            work_q.put_nowait(None)
+        fwd_q.put_nowait(None)  # forwarder finishes, then closes the download queue
 
     async def consumer():
         while True:
@@ -696,7 +932,8 @@ async def run_link(post, b, p, ctx):
 
     builder = events.NewMessage(from_users=b, incoming=True)
     client.add_event_handler(on_reply, builder)
-    tasks = [asyncio.create_task(producer())] + [asyncio.create_task(consumer()) for _ in range(n_workers)]
+    tasks = ([asyncio.create_task(producer()), asyncio.create_task(forwarder())]
+             + [asyncio.create_task(consumer()) for _ in range(n_workers)])
     ok = False
     try:
         await asyncio.gather(*tasks)
@@ -738,6 +975,7 @@ async def post_worker():
         try:
             for b, p in links:
                 await running.wait()
+                await flood_gate()  # never start a new link during a flood wait
                 key = f"{b.lower()}:{p}"
                 if key in DONE:
                     STATS["links_total"] -= 1
@@ -760,7 +998,8 @@ async def post_worker():
                     STATS["links_failed"] += 1
                 save_state()
                 NOW["text"] = ""
-                await asyncio.sleep(DELAY_BETWEEN_LINKS)
+                # gap between links grows after a flood wait / on 'Safe pace', shrinks again later
+                await asyncio.sleep(DELAY_BETWEEN_LINKS * pace_factor() * random.uniform(0.9, 1.4))
         finally:
             STATS["links_total"] -= remaining
 
@@ -794,45 +1033,72 @@ async def on_new_post(ev):
 
 
 # ======================= UI text / buttons =======================
+# Every screen = card() text + buttons in exactly 2 columns -> equal widths, nothing uneven.
 def B(text, data):
     return Button.inline(text, data=data)
 
 
-def menu_text():
+def bt(icon, label, data):
+    return B(f"{icon} {sc(label)}", data)
+
+
+def foot():
+    return [bt("🏠", "menu", "m:main"), bt("📊", "status", "q:status")]
+
+
+def yes_no(yes, no):
+    return [bt("✅", "yes", yes), bt("❌", "cancel", no)]
+
+
+def onoff(v):
+    return sc("on" if v else "off")
+
+
+def menu_text(note=None):
     f, t = CFG.get("from"), CFG.get("to")
     rng = "poora channel"
     if f or t:
-        rng = f"post #{f or 'start'} → #{t or 'latest'}"
-    return (
-        "🤖 **Channel Backup Bot**\n\n"
-        f"📥 Source: {CFG.get('source_name', '❌ not set')}\n"
-        f"📤 Destination: {CFG.get('dest_name', '❌ not set')}\n"
-        f"🎯 Range: {rng}\n"
-        f"🚫 Promo skip: {len(CFG.get('promos') or [])} saved\n"
-        f"⏭ Skip first file: {'ON' if CFG.get('skip_first', True) else 'OFF'}\n"
-        f"📨 Forward mode: {'ON' if CFG.get('forward', True) else 'OFF (download+upload)'}\n"
-        f"✅ Done links: {len(DONE)}\n"
-        f"🔴 Auto new posts: {'ON' if CFG.get('auto') else 'OFF'}"
-    )
+        rng = f"#{f or 'start'} → #{t or 'latest'}"
+    lines = [
+        kv("📥", "source", CFG.get("source_name", "❌ not set")),
+        kv("📤", "dest", CFG.get("dest_name", "❌ not set")),
+        kv("🎯", "range", rng),
+        kv("🚫", "promo", f"{len(CFG.get('promos') or [])} saved"),
+        kv("✅", "done", f"{len(DONE)} links"),
+    ]
+    if flood_left() > 0:
+        lines.append(kv("⏳", "flood wait", fmt_secs(flood_left())))
+    return card("🤖", "Backup Bot", lines, note)
 
 
 def menu_buttons():
     return [
-        [B("📥 Source channel", "ch:src:0"), B("📤 Destination", "ch:dst:0")],
-        [B("🎯 Select range", "rg:menu"), B("🚫 Promo skip", "pr:menu")],
-        [B("🔍 Scan & Start", "go:scan")],
-        [B("📊 Status", "q:status"), B("🔁 Retry failed", "q:retry")],
-        [B(f"🔴 Auto new posts: {'ON' if CFG.get('auto') else 'OFF'}", "q:auto")],
-        [B(f"📨 Forward mode: {'ON' if CFG.get('forward', True) else 'OFF'}", "q:fwd")],
-        [B(f"⚡ Parallel files: {CFG.get('parallel', DEFAULT_PARALLEL)}", "q:speed"), B("♻️ Reset downloaded", "rs:menu")],
+        [bt("📥", "source", "ch:src:0"), bt("📤", "destination", "ch:dst:0")],
+        [bt("🎯", "range", "rg:menu"), bt("🚫", "promo skip", "pr:menu")],
+        [bt("🔍", "scan & start", "go:scan"), bt("📊", "status", "q:status")],
+        [bt("🔁", "retry failed", "q:retry"), bt("♻️", "reset", "rs:menu")],
+        [B(f"🔴 {sc('auto')}: {onoff(CFG.get('auto'))}", "q:auto"),
+         B(f"📨 {sc('forward')}: {onoff(CFG.get('forward', True))}", "q:fwd")],
+        [B(f"⚡ {sc('parallel')}: {CFG.get('parallel', DEFAULT_PARALLEL)}", "q:speed"),
+         B(f"🛡 {sc('pace')}: {sc(SAFE_LEVELS[safe_level()][0])}", "q:safe")],
     ]
 
 
-async def refresh_channels():
-    CH_CACHE.clear()
-    async for d in client.iter_dialogs(limit=500):
-        if d.is_channel and not d.is_group:
-            CH_CACHE.append((utils.get_peer_id(d.entity), d.name or str(d.id)))
+CH_TS = {"t": 0.0}
+
+
+async def refresh_channels(force=False):
+    if CH_CACHE and not force and time.monotonic() - CH_TS["t"] < 60:
+        return  # GetDialogs is flood-prone -> reuse the list for a minute
+
+    async def _load():
+        out = []
+        async for d in client.iter_dialogs(limit=500):
+            if d.is_channel and not d.is_group:
+                out.append((utils.get_peer_id(d.entity), d.name or str(d.id)))
+        return out
+    CH_CACHE[:] = await flood_safe(_load, "dialogs", pace=False)
+    CH_TS["t"] = time.monotonic()
 
 
 def channel_view(kind, page):
@@ -843,61 +1109,57 @@ def channel_view(kind, page):
     rows = []
     for pid, title in CH_CACHE[page * per:(page + 1) * per]:
         mark = "✅ " if pid == cur else ""
-        rows.append([B(f"{mark}{title[:40]}", f"set:{kind}:{pid}")])
-    nav = []
-    if page > 0:
-        nav.append(B("⬅️", f"ch:{kind}:{page - 1}"))
-    nav.append(B(f"{page + 1}/{pages}", "noop"))
-    if page < pages - 1:
-        nav.append(B("➡️", f"ch:{kind}:{page + 1}"))
-    rows.append(nav)
-    rows.append([B("🏠 Menu", "m:main")])
-    title = "📥 Source channel chuno (jisme link wali posts hain)" if kind == "src" \
-        else "📤 Destination channel chuno (private backup channel)"
-    return title, rows
+        rows.append([B(f"{mark}{title[:30]}", f"set:{kind}:{pid}")])
+    prev_b = bt("⬅️", "prev", f"ch:{kind}:{page - 1}") if page > 0 else B("·", "noop")
+    next_b = B(f"{sc('next')} ➡️", f"ch:{kind}:{page + 1}") if page < pages - 1 else B("·", "noop")
+    rows.append([prev_b, next_b])
+    rows.append(foot())
+    if kind == "src":
+        text = card("📥", "Source channel", [kv("📄", "page", f"{page + 1}/{pages}")],
+                    "Jisme link wali posts hain wo channel chuno.")
+    else:
+        text = card("📤", "Destination", [kv("📄", "page", f"{page + 1}/{pages}")],
+                    "Private backup channel chuno.")
+    return text, rows
 
 
-def promo_view():
-    n = len(CFG.get("promos") or [])
-    text = (
-        "🚫 **Promo skip**\n\n"
-        f"Saved promos: {n}\n\n"
-        "➕ Add dabake promo message (image + caption) bhejo ya file bot se forward karo. "
-        "Aise files har link me skip hongi.\n\n"
-        "⏭ 'Skip first file' ON ho to file bot ki sabse pehli file kabhi download/forward nahi hogi.\n"
-        "⏭ 'Skip last file' ON ho to har link ki aakhri file skip hogi "
-        "(sirf tab jab koi saved promo match na ho)."
-    )
+def promo_view(note=None):
+    lines = [
+        kv("💾", "saved", len(CFG.get("promos") or [])),
+        kv("⏭", "skip first", "ON" if CFG.get("skip_first", True) else "OFF"),
+        kv("⏮", "skip last", "ON" if CFG.get("skip_last") else "OFF"),
+    ]
+    text = card("🚫", "Promo skip", lines,
+                note or "Add: promo (image + caption) forward karo.\nFirst / Last ON = us number ki file skip.")
     rows = [
-        [B("➕ Add promo", "pr:add"), B("🗑 Clear all", "pr:clear")],
-        [B(f"⏭ Skip first file: {'ON' if CFG.get('skip_first', True) else 'OFF'}", "pr:first")],
-        [B(f"⏭ Skip last file: {'ON' if CFG.get('skip_last') else 'OFF'}", "pr:last")],
-        [B("🏠 Menu", "m:main")],
+        [bt("➕", "add", "pr:add"), bt("🗑", "clear", "pr:clear")],
+        [B(f"⏭ {sc('first')}: {onoff(CFG.get('skip_first', True))}", "pr:first"),
+         B(f"⏮ {sc('last')}: {onoff(CFG.get('skip_last'))}", "pr:last")],
+        foot(),
     ]
     return text, rows
 
 
 async def describe_post(pid):
     try:
-        m = await client.get_messages(CFG["source"], ids=pid)
+        m = await flood_safe(lambda: client.get_messages(CFG["source"], ids=pid), "get_messages", pace=False)
     except Exception:
         m = None
     if not m:
         return f"#{pid} (post nahi mili)"
-    snip = (m.raw_text or "").replace("\n", " ")[:45]
-    return f"#{pid} • {m.date.strftime('%d %b %Y')} • {snip}"
+    snip = (m.raw_text or "").replace("\n", " ")[:40]
+    return f"#{pid} · {m.date.strftime('%d %b %Y')} · {snip}"
 
 
 async def range_view():
     f, t = CFG.get("from"), CFG.get("to")
-    a = await describe_post(f) if f else "Shuruat se (pehli post)"
-    b = await describe_post(t) if t else "Latest post tak"
-    text = f"🎯 **Range**\n\n▶️ FROM: {a}\n\n⏹ TO: {b}"
+    a = await describe_post(f) if f else "shuruat se"
+    b = await describe_post(t) if t else "latest tak"
+    text = card("🎯", "Range", [kv("▶️", "from", a), kv("⏹", "to", b)])
     rows = [
-        [B("📍 Set FROM post", "rg:from"), B("📍 Set TO post", "rg:to")],
-        [B("⏮ FROM = beginning", "rg:first"), B("⏭ TO = latest", "rg:last")],
-        [B("🧹 Clear range", "rg:clear")],
-        [B("🔍 Scan & Start", "go:scan"), B("🏠 Menu", "m:main")],
+        [bt("📍", "from post", "rg:from"), bt("📍", "to post", "rg:to")],
+        [bt("⏮", "beginning", "rg:first"), bt("⏭", "latest", "rg:last")],
+        [bt("🔍", "scan & start", "go:scan"), bt("🏠", "menu", "m:main")],
     ]
     return text, rows
 
@@ -906,39 +1168,50 @@ def status_view():
     s = STATS
     if not running.is_set():
         state = "⏸ Paused"
+    elif flood_left() > 0:
+        state = "⏳ Flood wait"
     elif is_idle():
         state = "✅ Finished" if s["links_total"] else "💤 Idle"
     else:
         state = "▶️ Running"
     lines = [
-        "📊 **Status**\n",
-        f"State: {state}",
-        f"Links: {s['links_done']}/{s['links_total']}  (failed: {s['links_failed']})",
-        f"Files uploaded: {s['files_done']}/{s['files_total']}",
-        f"Queue: {link_q.qsize()} posts",
+        kv("⚙️", "state", state),
+        kv("🔗", "links", f"{s['links_done']}/{s['links_total']} · failed {s['links_failed']}"),
+        kv("📁", "files", f"{s['files_done']}/{s['files_total']}"),
+        kv("🗂", "queue", f"{link_q.qsize()} posts"),
     ]
+    note = None
+    left = flood_left()
+    if left > 0:
+        lines.append(kv("⏳", "wait", f"{fmt_secs(left)} · {FLOOD['what']}"))
+        note = "Telegram ne rok lagayi hai. Bot khud ruk kar aage chalega."
+    if pace_factor() > 1.05:
+        lines.append(kv("🐢", "pace", f"x{pace_factor():.1f} (slow)"))
     if NOW["text"]:
-        lines.append("\n" + NOW["text"])
-    if CURRENT:
-        lines.append("")
-        lines += list(CURRENT.values())[:8]
+        lines.append(f"<i>{esc(NOW['text'])}</i>")
+    for v in list(CURRENT.values())[:8]:
+        lines.append(f"<code>{esc(v)}</code>")
+    text = card("📊", "Status", lines, note)
     rows = [
-        [B("⏸ Pause" if running.is_set() else "▶️ Resume", "q:pause" if running.is_set() else "q:resume"),
-         B("⏹ Stop", "q:stop")],
-        [B("🔄 Refresh", "q:status"), B("🏠 Menu", "m:main")],
+        [bt("⏸", "pause", "q:pause") if running.is_set() else bt("▶️", "resume", "q:resume"),
+         bt("⏹", "stop", "q:stop")],
+        [bt("🔄", "refresh", "q:status"), bt("🏠", "menu", "m:main")],
     ]
-    return "\n".join(lines), rows
+    return text, rows
 
 
 async def live_status(chat_id, msg_id):
     try:
         while True:
-            await asyncio.sleep(6)
+            await asyncio.sleep(8)
             text, rows = status_view()
             try:
                 await bot.edit_message(chat_id, msg_id, text, buttons=rows)
             except MessageNotModifiedError:
                 pass
+            except (FloodWaitError, SlowModeWaitError) as e:
+                await asyncio.sleep(e.seconds + 2)  # only the status view waits, the real work keeps running
+                continue
             if is_idle():
                 break
     except asyncio.CancelledError:
@@ -957,12 +1230,19 @@ async def scan_range():
     f = CFG.get("from") or 0
     t = CFG.get("to") or 0
     posts = []
-    async for m in client.iter_messages(CFG["source"], reverse=True, min_id=max(f - 1, 0)):
-        if t and m.id > t:
-            break
-        if find_links(m):
-            posts.append(m)
-    return posts
+    min_id = max(f - 1, 0)
+    while True:
+        try:
+            async for m in client.iter_messages(CFG["source"], reverse=True, min_id=min_id, wait_time=1):
+                if t and m.id > t:
+                    return posts
+                min_id = m.id
+                if find_links(m):
+                    posts.append(m)
+            return posts
+        except (FloodWaitError, SlowModeWaitError) as e:
+            note_flood(getattr(e, "seconds", 30), "scan")  # wait, then continue from the last post
+            await flood_gate()
 
 
 # ======================= bot handlers =======================
@@ -977,13 +1257,17 @@ def owner_only(ev):
     return ev.sender_id == OWNER["id"]
 
 
+def cancel_row(back):
+    return [[bt("❌", "cancel", back), bt("🏠", "menu", "m:main")]]
+
+
 @bot.on(events.CallbackQuery())
 async def on_callback(ev):
     if not owner_only(ev):
         await ev.answer("Private bot", alert=True)
         return
     if not LOGIN["ok"]:
-        await ev.answer("Pehle login karo: bot me /start bhejo", alert=True)
+        await ev.answer("Pehle login: bot me /start bhejo", alert=True)
         return
     d = ev.data.decode()
     AWAIT["mode"] = None
@@ -1014,10 +1298,10 @@ async def on_callback(ev):
             CFG[key] = pid
             CFG[key + "_name"] = name
             save_cfg()
-            warn = ""
+            warn = None
             if CFG.get("source") and CFG.get("source") == CFG.get("dest"):
-                warn = "\n\n⚠️ Source aur destination same hain! Alag channel rakho."
-            await safe_edit(ev, menu_text() + warn, menu_buttons())
+                warn = "⚠️ Source aur destination same hain! Alag rakho."
+            await safe_edit(ev, menu_text(warn), menu_buttons())
 
         # ---------- promo ----------
         elif d == "pr:menu":
@@ -1026,12 +1310,9 @@ async def on_callback(ev):
 
         elif d == "pr:add":
             AWAIT["mode"] = "promo"
-            await safe_edit(
-                ev,
-                "🚫 Promo wala message (image + caption) yahan bhejo.\n\n"
-                "Sabse aasan: file bot me jo promo aata hai use seedha is bot ko **forward** karo.",
-                [[B("❌ Cancel", "pr:menu")]],
-            )
+            await safe_edit(ev, card("🚫", "Add promo",
+                                     note="Promo (image + caption) bhejo ya file bot se forward karo."),
+                            cancel_row("pr:menu"))
 
         elif d == "pr:clear":
             CFG["promos"] = []
@@ -1045,17 +1326,16 @@ async def on_callback(ev):
             text, rows = promo_view()
             await safe_edit(ev, text, rows)
 
-        elif d == "q:fwd":
-            CFG["forward"] = not CFG.get("forward", True)
-            save_cfg()
-            await safe_edit(ev, menu_text() + "\n\n(Forward OFF = download + upload, forward ON = seedha forward, "
-                                              "block ho to apne aap download+upload)", menu_buttons())
-
         elif d == "pr:last":
             CFG["skip_last"] = not CFG.get("skip_last")
             save_cfg()
             text, rows = promo_view()
             await safe_edit(ev, text, rows)
+
+        elif d == "q:fwd":
+            CFG["forward"] = not CFG.get("forward", True)
+            save_cfg()
+            await safe_edit(ev, menu_text("ON = seedha forward (block ho to download+upload)."), menu_buttons())
 
         # ---------- range ----------
         elif d == "rg:menu":
@@ -1067,13 +1347,10 @@ async def on_callback(ev):
 
         elif d in ("rg:from", "rg:to"):
             AWAIT["mode"] = "from" if d == "rg:from" else "to"
-            which = "PEHLI" if AWAIT["mode"] == "from" else "AAKHRI"
-            await safe_edit(
-                ev,
-                f"📍 Source channel ki **{which}** post yahan bhejo:\n\n"
-                "• post ko forward karo, ya\n• post ka link bhejo (t.me/c/.../123), ya\n• sirf message ID number likho",
-                [[B("❌ Cancel", "rg:menu")]],
-            )
+            which = "FROM" if AWAIT["mode"] == "from" else "TO"
+            await safe_edit(ev, card("📍", f"{which} post",
+                                     note="Post forward karo, link bhejo ya message ID likho."),
+                            cancel_row("rg:menu"))
 
         elif d in ("rg:first", "rg:last", "rg:clear"):
             if d in ("rg:first", "rg:clear"):
@@ -1092,25 +1369,24 @@ async def on_callback(ev):
             if CFG["source"] == CFG["dest"]:
                 await ev.answer("Source aur destination same hain", alert=True)
                 return
-            await safe_edit(ev, "🔍 Scan ho raha hai, thoda ruko...")
+            await safe_edit(ev, card("🔍", "Scanning", note="Thoda ruko..."))
             posts = await scan_range()
             SCAN["posts"] = posts
             if not posts:
-                await safe_edit(ev, "Is range me link wali koi post nahi mili.",
-                                [[B("🎯 Range badlo", "rg:menu"), B("🏠 Menu", "m:main")]])
+                await safe_edit(ev, card("🔍", "Scan result", note="Is range me link wali post nahi mili."),
+                                [[bt("🎯", "range", "rg:menu"), bt("🏠", "menu", "m:main")]])
                 return
             total = sum(len(find_links(p)) for p in posts)
             todo = sum(len(pending_links(p)) for p in posts)
-            text = (
-                "🔍 **Scan result**\n\n"
-                f"Posts with links: {len(posts)}\n"
-                f"Links: {total}  (already done: {total - todo}, to download: {todo})\n\n"
-                f"First: {await describe_post(posts[0].id)}\n"
-                f"Last: {await describe_post(posts[-1].id)}\n\n"
-                "Order: purani post se nayi post ki taraf, ek-ek link."
-            )
-            await safe_edit(ev, text, [[B("✅ Start", "go:start")],
-                                       [B("🎯 Range badlo", "rg:menu"), B("❌ Cancel", "m:main")]])
+            lines = [
+                kv("📨", "posts", len(posts)),
+                kv("🔗", "links", f"{total} · done {total - todo} · todo {todo}"),
+                kv("▶️", "first", await describe_post(posts[0].id)),
+                kv("⏹", "last", await describe_post(posts[-1].id)),
+            ]
+            await safe_edit(ev, card("🔍", "Scan result", lines, "Purani post se nayi ki taraf, ek-ek link."),
+                            [[bt("✅", "start", "go:start"), bt("🎯", "range", "rg:menu")],
+                             [bt("❌", "cancel", "m:main"), bt("🏠", "menu", "m:main")]])
 
         elif d == "go:start":
             posts = SCAN["posts"]
@@ -1139,7 +1415,7 @@ async def on_callback(ev):
             CFG["paused"] = True
             save_cfg()
             text, rows = status_view()
-            await safe_edit(ev, text + "\n\n(chal raha link poora hoga, uske baad ruk jayega)", rows)
+            await safe_edit(ev, text, rows)
 
         elif d == "q:resume":
             running.set()
@@ -1150,10 +1426,9 @@ async def on_callback(ev):
             attach_live(ev.chat_id, ev.message_id)
 
         elif d == "q:stop":
-            await safe_edit(ev, "⏹ Rok raha hoon...")
+            await safe_edit(ev, card("⏹", "Stopping", note="Rok raha hoon..."))
             await hard_stop()
-            await safe_edit(ev, "⏹ Stopped. Chalta hua link cancel hua (adhura upload destination se hata diya), "
-                                "queue clear.\n\n" + menu_text(), menu_buttons())
+            await safe_edit(ev, menu_text("⏹ Stopped. Adhura upload hata diya, queue clear."), menu_buttons())
 
         elif d == "q:retry":
             if not FAILED or not CFG.get("source"):
@@ -1161,7 +1436,7 @@ async def on_callback(ev):
                 return
             ids = sorted(FAILED)
             FAILED.clear()
-            posts = await client.get_messages(CFG["source"], ids=ids)
+            posts = await flood_safe(lambda: client.get_messages(CFG["source"], ids=ids), "get_messages", pace=False)
             n = 0
             for p in posts:
                 if p:
@@ -1183,26 +1458,29 @@ async def on_callback(ev):
             nxt = vals[(vals.index(cur) + 1) % len(vals)] if cur in vals else DEFAULT_PARALLEL
             CFG["parallel"] = nxt
             save_cfg()
-            await safe_edit(ev, menu_text() + "\n\n⚡ Naya setting agle link se lagega. "
-                                "Zyada parallel = zyada speed, par chalti files disk par rehti hain "
-                                "(parallel x file size).", menu_buttons())
+            await safe_edit(ev, menu_text("Naya setting agle link se. Zyada parallel = zyada disk use."),
+                            menu_buttons())
 
+        elif d == "q:safe":
+            CFG["safe"] = (safe_level() + 1) % len(SAFE_LEVELS)
+            save_cfg()
+            await safe_edit(ev, menu_text("Flood wait aaye to Slow / Slowest rakho (bot ruk-ruk kar chalega)."),
+                            menu_buttons())
+
+        # ---------- reset ----------
         elif d == "rs:menu":
             await safe_edit(
                 ev,
-                f"♻️ **Reset downloaded**\n\nDone links: {len(DONE)}\nFailed posts: {len(FAILED)}\n\n"
-                "Reset ke baad wo links dobara download ho sakte hain.\n"
-                "⚠️ Destination me purani files delete nahi hongi, dobara download par duplicate banegi.",
-                [[B("🎯 Sirf current range reset", "rs:range")],
-                 [B("🗑 Sab kuch reset", "rs:all")],
-                 [B("🏠 Menu", "m:main")]],
+                card("♻️", "Reset", [kv("✅", "done links", len(DONE)), kv("❌", "failed posts", len(FAILED))],
+                     "Reset ke baad links dobara download honge (destination me duplicate banegi)."),
+                [[bt("🎯", "this range", "rs:range"), bt("🗑", "everything", "rs:all")], foot()],
             )
 
         elif d == "rs:range":
             if not CFG.get("source"):
                 await ev.answer("Pehle source channel chuno", alert=True)
                 return
-            await safe_edit(ev, "🔍 Range scan ho rahi hai...")
+            await safe_edit(ev, card("♻️", "Scanning", note="Range scan ho rahi hai..."))
             posts = await scan_range()
             keys = set()
             for p_ in posts:
@@ -1210,8 +1488,9 @@ async def on_callback(ev):
             RESET["keys"] = keys
             RESET["post_ids"] = {p_.id for p_ in posts}
             n = len(keys & DONE)
-            await safe_edit(ev, f"Range me {len(posts)} posts hain, unke {n} links 'done' hain.\n\n{n} links reset karu?",
-                            [[B("✅ Haan, reset karo", "rs:range:ok")], [B("❌ Cancel", "rs:menu")]])
+            await safe_edit(ev, card("♻️", "Reset range", [kv("📨", "posts", len(posts)), kv("🔗", "done links", n)],
+                                     f"{n} links reset karu?"),
+                            [yes_no("rs:range:ok", "rs:menu")])
 
         elif d == "rs:range:ok":
             n = len(RESET["keys"] & DONE)
@@ -1219,22 +1498,31 @@ async def on_callback(ev):
             FAILED.difference_update(RESET["post_ids"])
             save_state()
             RESET["keys"], RESET["post_ids"] = set(), set()
-            await safe_edit(ev, f"✅ {n} links reset ho gaye. Ab 🔍 Scan & Start se dobara chala sakte ho.",
-                            [[B("🔍 Scan & Start", "go:scan")], [B("🏠 Menu", "m:main")]])
+            await safe_edit(ev, card("✅", "Reset done", [kv("♻️", "links", n)],
+                                     "Ab Scan & Start se dobara chala sakte ho."),
+                            [[bt("🔍", "scan & start", "go:scan"), bt("🏠", "menu", "m:main")]])
 
         elif d == "rs:all":
-            await safe_edit(ev, f"Saare {len(DONE)} done links reset kar du?",
-                            [[B("✅ Haan, sab reset", "rs:all:ok")], [B("❌ Cancel", "rs:menu")]])
+            await safe_edit(ev, card("♻️", "Reset all", [kv("🔗", "done links", len(DONE))],
+                                     f"Saare {len(DONE)} links reset karu?"),
+                            [yes_no("rs:all:ok", "rs:menu")])
 
         elif d == "rs:all:ok":
             n = len(DONE)
             DONE.clear()
             FAILED.clear()
             save_state()
-            await safe_edit(ev, f"✅ {n} links reset ho gaye. Ab 🔍 Scan & Start se dobara chala sakte ho.",
-                            [[B("🔍 Scan & Start", "go:scan")], [B("🏠 Menu", "m:main")]])
+            await safe_edit(ev, card("✅", "Reset done", [kv("♻️", "links", n)],
+                                     "Ab Scan & Start se dobara chala sakte ho."),
+                            [[bt("🔍", "scan & start", "go:scan"), bt("🏠", "menu", "m:main")]])
 
         await ev.answer()
+    except (FloodWaitError, SlowModeWaitError) as e:
+        note_flood(getattr(e, "seconds", 30), "bot")
+        try:
+            await ev.answer(f"⏳ Telegram ne {fmt_secs(e.seconds)} roka hai, thodi der baad dabao.", alert=True)
+        except Exception:
+            pass
     except Exception as e:
         log.exception("callback error")
         try:
@@ -1256,7 +1544,7 @@ async def parse_post_ref(m):
         return int(mm.group(1)), None
     if text.isdigit():
         return int(text), None
-    return None, "Post forward karo, link bhejo ya message ID number likho."
+    return None, "Post forward karo, link bhejo ya message ID likho."
 
 
 @bot.on(events.NewMessage(incoming=True))
@@ -1283,8 +1571,8 @@ async def on_text(ev):
             data = await bot.download_media(ev.message, file=bytes)
             h = dhash_bytes(data) if data else None
         if h is None and len(cap) < 10:
-            await ev.respond("❌ Image (ya kam se kam 10 akshar ka caption) wala message bhejo.",
-                             buttons=[[B("Cancel", "pr:menu")]])
+            await ev.respond(card("❌", "Promo", note="Image ya 10+ akshar ka caption wala message bhejo."),
+                             buttons=cancel_row("pr:menu"))
             return
         promos = CFG.get("promos") or []
         promos.append({"hash": f"{h:016x}" if h is not None else None, "caption": cap})
@@ -1292,14 +1580,14 @@ async def on_text(ev):
         save_cfg()
         AWAIT["mode"] = None
         kind = "image + caption" if h is not None and cap else ("image" if h is not None else "caption")
-        text, rows = promo_view()
-        await ev.respond(f"✅ Promo save hua ({kind}).\n\n" + text, buttons=rows)
+        text, rows = promo_view(f"✅ Promo save hua ({esc(kind)}).")
+        await ev.respond(text, buttons=rows)
         return
 
     if mode in ("from", "to"):
         pid, err = await parse_post_ref(ev.message)
         if err:
-            await ev.respond("❌ " + err, buttons=[[B("Cancel", "rg:menu")]])
+            await ev.respond(card("❌", "Post", note=esc(err)), buttons=cancel_row("rg:menu"))
             return
         CFG[mode] = pid
         f, t = CFG.get("from"), CFG.get("to")

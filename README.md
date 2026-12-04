@@ -54,3 +54,15 @@ python bot.py
 - Scan & Start -> Status (live), Pause, Resume, Stop
 - Retry failed, Auto new posts ON/OFF
 - Parallel files (speed), Reset downloaded (current range ya sab)
+
+## Flood wait - kya fix hua
+- **Batch forward**: files ek-ek karke nahi, 20-20 ki ek request me forward hoti hain (requests bahut kam).
+- **Pacing**: send / forward / delete ke beech gap, links ke beech bhi gap (random jitter ke saath).
+- **Flood aaye to**: bot naye actions rok deta hai, wait poora karke wahin se aage chalta hai - link fail nahi hota.
+  Status me `Flood wait` ka live countdown dikhta hai.
+- **Auto slow-down**: flood ke baad speed apne aap kam hoti hai, phir dheere-dheere wapas badhti hai.
+- **🛡 Pace** button: Normal / Slow / Slowest - zyada flood aaye to Slow ya Slowest rakho.
+- Flood ke time download/upload ko "idle" ya "timeout" nahi gina jata; flood par forward se download+upload fallback nahi hota.
+- Channel list 60s cache hoti hai, username ek baar resolve hota hai, scan flood par wahin se resume hota hai.
+
+Tuning (bot.py ke upar): `FWD_BATCH`, `FWD_GAP`, `ACTION_GAP`, `DELAY_BETWEEN_LINKS`. Font style band karna ho: `FANCY = False`.
