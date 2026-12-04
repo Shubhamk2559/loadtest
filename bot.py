@@ -66,6 +66,8 @@ AUTO_PROMO_MIN = 100      # auto promo: image + caption with at least this many 
 PROMO_LENS = [60, 100, 150, 250, 400]
 KEEP_CAPTION = "premium on @desimembershiprobot"  # default: real files carry exactly this caption
 KEEP_SIMILARITY = 0.9
+KEEP_MAX_LEN = 60          # handle-match (@bot) only for SHORT captions; long captions = promo
+KEEP_MAX_LIST = 10
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("backup")
@@ -157,6 +159,10 @@ RESET = {"keys": set(), "post_ids": set()}
 CH_CACHE = []   # [(peer_id, title)]
 CURRENT = {}    # msg.id -> progress text
 NOW = {"text": ""}
+
+LASTFAIL = {"reason": "", "link": ""}   # shown in Status
+SKIPS = {"cur": None, "last": None}     # per-link skip counters
+SKIP_KEYS = ("first", "caption", "auto", "saved", "last")
 
 STATS = {"links_total": 0, "links_done": 0, "links_failed": 0, "files_total": 0, "files_done": 0}
 
@@ -586,16 +592,36 @@ def dhash_bytes(data):
         return None
 
 
+def _cap_norm(t):
+    return re.sub(r"[^\w@]+", " ", (t or "").lower()).strip()
+
+
+def keep_list():
+    """Allowed real-file captions (several allowed). Old single 'keep_caption' is still understood."""
+    caps = CFG.get("keep_captions")
+    if caps is None:
+        caps = [CFG.get("keep_caption") or KEEP_CAPTION]
+    return [c for c in caps if str(c).strip()]
+
+
 def keep_caption_skip(m):
-    """Keep-caption rule: every real file has the caption KEEP_CAPTION (or none).
-    Any OTHER caption = promo -> skip."""
+    """Keep-caption rule: a file is REAL if it has no caption, or its caption matches ANY allowed
+    caption (similar text, or the same @bot handle in a SHORT caption). Everything else = promo."""
     if not CFG.get("keep_on", True):
         return False
-    cap = re.sub(r"[^\w@]+", " ", (m.raw_text or "").lower()).strip()
+    cap = _cap_norm(m.raw_text)
     if not cap:
         return False  # no caption -> real file
-    want = re.sub(r"[^\w@]+", " ", str(CFG.get("keep_caption") or KEEP_CAPTION).lower()).strip()
-    return difflib.SequenceMatcher(None, cap, want).ratio() < KEEP_SIMILARITY
+    for want in keep_list():
+        w = _cap_norm(want)
+        if not w:
+            continue
+        if difflib.SequenceMatcher(None, cap, w).ratio() >= KEEP_SIMILARITY:
+            return False
+        hs = set(re.findall(r"@\w{4,}", w))
+        if hs and len(cap) <= KEEP_MAX_LEN and hs & set(re.findall(r"@\w{4,}", cap)):
+            return False  # e.g. "Buy from @bot" vs "premium on @bot": same handle, short caption
+    return True
 
 
 def is_auto_promo(m):
@@ -824,7 +850,15 @@ async def run_link(post, b, p, ctx):
     raw_q, work_q, fwd_q = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
     n_workers = max(1, int(CFG.get("parallel", DEFAULT_PARALLEL)))
     st = {"last": time.monotonic(), "accepted": 0, "promo": False, "seen": False,
-          "first": False, "nofwd": False}
+          "first": False, "nofwd": False, "later_promo": 0, "err": False, "first_msg": None,
+          "sk": {k: 0 for k in SKIP_KEYS}}
+    SKIPS["cur"] = st["sk"]
+    short = f"{b} ..{p[-6:]}"
+
+    def fail(reason):
+        LASTFAIL["reason"] = reason
+        LASTFAIL["link"] = short
+        log.warning("link failed reason (%s): %s", short, reason)
     had_header = bool(ctx["header"])
     promos = CFG.get("promos") or []
 
@@ -915,19 +949,27 @@ async def run_link(post, b, p, ctx):
             if CFG.get("skip_first", True) and not st["first"]:
                 st["first"] = True
                 st["promo"] = True  # first file is the promo -> a later 'skip last' must not drop a real file
+                st["sk"]["first"] += 1
+                st["first_msg"] = m
                 log.info("skip_first: first file skipped, not downloaded (msg %s)", m.id)
                 continue
             if keep_caption_skip(m):
                 log.info("other caption -> promo skipped (msg %s): %.40s", m.id, (m.raw_text or "").replace("\n", " "))
                 st["promo"] = True
+                st["sk"]["caption"] += 1
+                st["later_promo"] += 1
                 continue
             if is_auto_promo(m):
                 log.info("auto promo skipped (msg %s, image + %d chars caption)", m.id, len((m.raw_text or "").strip()))
                 st["promo"] = True
+                st["sk"]["auto"] += 1
+                st["later_promo"] += 1
                 continue
             if promos and await is_promo(m, promos):
                 log.info("promo skipped (msg %s)", m.id)
                 st["promo"] = True
+                st["sk"]["saved"] += 1
+                st["later_promo"] += 1
                 continue
             if CFG.get("skip_last"):
                 if held:
@@ -939,7 +981,19 @@ async def run_link(post, b, p, ctx):
             if st["promo"]:
                 await accept(held)  # a real promo was already found -> this one is a real file
             else:
+                st["sk"]["last"] += 1
                 log.info("skip_last: dropping last file")
+        # Rescue: some bots send [REAL file, promo] (promo LAST). Then 'skip first' ate the only real
+        # file. If nothing else was accepted but a promo was recognised AFTER the first file,
+        # and the first file itself does not look like a promo -> it was real, send it.
+        fm = st["first_msg"]
+        if (st["accepted"] == 0 and fm is not None and st["later_promo"] > 0
+                and CFG.get("rescue_first", True)):
+            if (not keep_caption_skip(fm) and not is_auto_promo(fm)
+                    and not (promos and await is_promo(fm, promos))):
+                st["sk"]["first"] -= 1
+                log.info("rescue_first: first file was real (promo came last) -> sent (msg %s)", fm.id)
+                await accept(fm)
         fwd_q.put_nowait(None)  # forwarder finishes, then closes the download queue
 
     async def consumer():
@@ -975,9 +1029,14 @@ async def run_link(post, b, p, ctx):
     except asyncio.CancelledError:
         dest_cleanup()
         raise
-    except Exception:
+    except Exception as e:
+        st["err"] = True
         log.exception("link failed: %s", key)
+        fail(f"{type(e).__name__}: {str(e)[:60]}")
     finally:
+        SKIPS["cur"] = None
+        SKIPS["last"] = st["sk"]
+        log.info("link summary %s: accepted=%d skipped=%s", key, st["accepted"], st["sk"])
         client.remove_event_handler(on_reply, builder)
         for t in tasks:
             if not t.done():
@@ -995,8 +1054,18 @@ async def run_link(post, b, p, ctx):
         return True
     if st["accepted"] == 0:
         log.warning("no usable files for %s", key)
+        if not st["err"]:
+            sk = st["sk"]
+            if not st["seen"]:
+                fail(f"file bot ne {FIRST_REPLY_TIMEOUT}s me koi file nahi bheji")
+            elif sum(sk.values()):
+                fail("saari files promo rule se skip: " + ", ".join(f"{k} {v}" for k, v in sk.items() if v))
+            else:
+                fail("koi file accept nahi hui")
         spawn_delete(b, junk)
         return False
+    if not st["err"]:
+        fail("beech me fail (forward/upload error) - logs dekho")
     dest_cleanup()  # failed midway -> remove partial upload from destination
     return False
 
@@ -1020,8 +1089,10 @@ async def post_worker():
                     ok = await run_link(post, b, p, ctx)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as e:
                     log.exception("run_link error")
+                    LASTFAIL["reason"] = f"{type(e).__name__}: {str(e)[:60]}"
+                    LASTFAIL["link"] = f"{b} ..{p[-6:]}"
                 remaining -= 1
                 if ok:
                     DONE.add(key)
@@ -1162,16 +1233,18 @@ def promo_view(note=None):
         kv("💾", "saved", len(CFG.get("promos") or [])),
         kv("⏭", "skip first", "ON" if CFG.get("skip_first", True) else "OFF"),
         kv("⏮", "skip last", "ON" if CFG.get("skip_last") else "OFF"),
-        kv("🏷", "keep caption", f"{'ON' if CFG.get('keep_on', True) else 'OFF'} · {str(CFG.get('keep_caption') or KEEP_CAPTION)[:40]}"),
+        kv("🏷", "keep caption", f"{'ON' if CFG.get('keep_on', True) else 'OFF'} · {len(keep_list())} allowed · {str((keep_list() or ['-'])[0])[:30]}"),
+        kv("🛟", "rescue first", "ON" if CFG.get("rescue_first", True) else "OFF"),
         kv("🖼", "auto promo", f"{'ON' if CFG.get('auto_promo', True) else 'OFF'} · {CFG.get('promo_len', AUTO_PROMO_MIN)}+ chars"),
     ]
     text = card("🚫", "Promo skip", lines,
-                note or "Keep caption: sirf wahi caption (ya bina caption) wali file rahegi, baaki skip.\nAuto: image + lamba caption = promo.")
+                note or "Keep caption: allowed caption (ya bina caption) wali file rahegi, baaki skip.\nRescue: promo last aaye to first file wapas le leta hai.")
     rows = [
         [bt("➕", "add", "pr:add"), bt("🗑", "clear", "pr:clear")],
         [B(f"⏭ {sc('first')}: {onoff(CFG.get('skip_first', True))}", "pr:first"),
          B(f"⏮ {sc('last')}: {onoff(CFG.get('skip_last'))}", "pr:last")],
         [B(f"🏷 {sc('caption')}: {onoff(CFG.get('keep_on', True))}", "pr:keep"), bt("✏️", "set caption", "pr:keepset")],
+        [bt("➕", "add caption", "pr:keepadd"), B(f"🛟 {sc('rescue')}: {onoff(CFG.get('rescue_first', True))}", "pr:rescue")],
         [B(f"🖼 {sc('auto')}: {onoff(CFG.get('auto_promo', True))}", "pr:auto"),
          B(f"📏 {sc('min')}: {CFG.get('promo_len', AUTO_PROMO_MIN)}", "pr:len")],
         foot(),
@@ -1226,6 +1299,13 @@ def status_view():
         note = "Telegram ne rok lagayi hai. Bot khud ruk kar aage chalega."
     if pace_factor() > 1.05:
         lines.append(kv("🐢", "pace", f"x{pace_factor():.1f} (slow)"))
+    sk = SKIPS["cur"] or SKIPS["last"]
+    if sk:
+        tag = "ye link" if SKIPS["cur"] else "pichhla link"
+        lines.append(kv("⏭", f"skip ({tag})",
+                        f"first {sk['first']} · cap {sk['caption']} · auto {sk['auto']} · saved {sk['saved']} · last {sk['last']}"))
+    if LASTFAIL["reason"]:
+        lines.append(kv("❗", "last fail", f"{LASTFAIL['link']} → {LASTFAIL['reason']}"))
     if NOW["text"]:
         lines.append(f"<i>{esc(NOW['text'])}</i>")
     for v in list(CURRENT.values())[:8]:
@@ -1377,12 +1457,20 @@ async def on_callback(ev):
             text, rows = promo_view()
             await safe_edit(ev, text, rows)
 
-        elif d == "pr:keepset":
-            AWAIT["mode"] = "keepcap"
-            await safe_edit(ev, card("🏷", "Keep caption",
-                                     [kv("✅", "abhi", CFG.get("keep_caption") or KEEP_CAPTION)],
-                                     "Wo caption bhejo jo har asli file par hota hai."),
+        elif d in ("pr:keepset", "pr:keepadd"):
+            AWAIT["mode"] = "keepcap" if d == "pr:keepset" else "keepadd"
+            cur = [kv("✅", f"{i + 1}", c[:40]) for i, c in enumerate(keep_list()[:5])] or [kv("✅", "abhi", "-")]
+            await safe_edit(ev, card("🏷", "Keep caption", cur,
+                                     "Asli file ka caption bhejo (ek ya kai lines, har line = ek allowed caption).\n"
+                                     "Ya asli file hi bhej do, uska caption seekh lunga.\n"
+                                     + ("Ye purani list badal dega." if d == "pr:keepset" else "Ye list me jud jayega.")),
                             cancel_row("pr:menu"))
+
+        elif d == "pr:rescue":
+            CFG["rescue_first"] = not CFG.get("rescue_first", True)
+            save_cfg()
+            text, rows = promo_view()
+            await safe_edit(ev, text, rows)
 
         elif d == "pr:auto":
             CFG["auto_promo"] = not CFG.get("auto_promo", True)
@@ -1649,17 +1737,22 @@ async def on_text(ev):
         await ev.respond(text, buttons=rows)
         return
 
-    if mode == "keepcap":
-        txt = (ev.raw_text or "").strip()
-        if len(txt) < 3:
-            await ev.respond(card("❌", "Caption", note="Kam se kam 3 akshar ka caption bhejo."),
+    if mode in ("keepcap", "keepadd"):
+        lines = [l.strip() for l in (ev.raw_text or "").splitlines() if len(l.strip()) >= 3]
+        if not lines:
+            await ev.respond(card("❌", "Caption", note="Kam se kam 3 akshar ka caption (ya caption wali file) bhejo."),
                              buttons=cancel_row("pr:menu"))
             return
-        CFG["keep_caption"] = txt
+        caps = keep_list() if mode == "keepadd" else []
+        for l in lines:
+            if l not in caps:
+                caps.append(l)
+        CFG["keep_captions"] = caps[-KEEP_MAX_LIST:]
+        CFG.pop("keep_caption", None)
         CFG["keep_on"] = True
         save_cfg()
         AWAIT["mode"] = None
-        text, rows = promo_view("✅ Caption save hua. Isse alag caption wali file skip hogi.")
+        text, rows = promo_view(f"✅ {len(CFG['keep_captions'])} caption allowed. Inse alag caption wali file skip hogi.")
         await ev.respond(text, buttons=rows)
         return
 
